@@ -5,12 +5,12 @@
 static void* Real64(volatile uint32_t* slot, size_t size, void (*init)(void*)) {
     uint32_t v = *slot;
     if (v) return (void*)(uintptr_t)v;
-    void* p = HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, size);
+    void* p = LoaderAlloc(HEAP_ZERO_MEMORY, size);
     if (init) init(p);
     uint32_t mine = (uint32_t)(uintptr_t)p;
     uint32_t was = (uint32_t)InterlockedCompareExchange((volatile LONG*)slot, (LONG)mine, 0);
     if (was) {   // another thread made it first
-        HeapFree(LowHeap(), 0, p);
+        LoaderFree(p);
         return (void*)(uintptr_t)was;
     }
     return p;
@@ -141,7 +141,7 @@ static uint64_t B_GetEnvironmentStringsW() {
     size_t n = 0;
     while (e[n] || e[n + 1]) n++;
     n += 2;
-    wchar_t* low = (wchar_t*)HeapAlloc(LowHeap(), 0, n * 2);
+    wchar_t* low = (wchar_t*)LoaderAlloc(0, n * 2);
     memcpy(low, e, n * 2);
     FreeEnvironmentStringsW(e);
     return (uint64_t)low;
@@ -152,13 +152,13 @@ static uint64_t B_GetEnvironmentStringsA() {   // the wide block, converted (emb
     while (e[n] || e[n + 1]) n++;
     n += 2;
     int bytes = WideCharToMultiByte(CP_ACP, 0, e, (int)n, nullptr, 0, nullptr, nullptr);
-    char* low = (char*)HeapAlloc(LowHeap(), 0, bytes);
+    char* low = (char*)LoaderAlloc(0, bytes);
     WideCharToMultiByte(CP_ACP, 0, e, (int)n, low, bytes, nullptr, nullptr);
     FreeEnvironmentStringsW(e);
     return (uint64_t)low;
 }
 static uint64_t B_FreeEnvironmentStrings(uint64_t p) {
-    if (p) HeapFree(LowHeap(), 0, (void*)(uintptr_t)p);
+    if (p) LoaderFree((void*)(uintptr_t)p);
     return TRUE;
 }
 // EncodePointer / DecodePointer: the 64-bit ones give 64-bit values, of which 32-bit code keeps half; a pointer below

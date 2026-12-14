@@ -12,6 +12,8 @@
 
 #include "peload.h"
 #include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 #include <immintrin.h>
 #include <cstring>
 #include <string>
@@ -43,7 +45,10 @@ static bool LowProtect(void* p, size_t size, ULONG prot) {
 // where threads' 32-bit thread blocks will go: the low 32 bits of their 64-bit TEBs, which Windows places close to
 // each other; our own memory below 2 GB keeps 128 MB clear of that spot (else a new thread finds its place taken)
 static bool NearTebs(uintptr_t at, size_t size) {
-    static const uintptr_t teb = (uint32_t)(uintptr_t)NtCurrentTeb();
+    // (only a thread block that really is below 4 GB: the low half of one above it blocked a random 256 MB band, and
+    // Cars 2's 996 MB block failed on some runs)
+    static const uintptr_t teb = (uintptr_t)NtCurrentTeb();
+    if (teb >= 0x100000000ull) return false;
     const uintptr_t lo = teb > (128u << 20) ? teb - (128u << 20) : 0, hi = teb + (128u << 20);
     return at < hi && at + size > lo;
 }
@@ -67,6 +72,7 @@ struct Bridged {
     int args;           // 32-bit stack arguments
     bool cdecl_;        // caller removes the arguments
     int calls = 0;
+    uint64_t missingRet = 0;   // a missing function's answer (MissingRet32)
 };
 static std::deque<Bridged> g_fn;   // a deque: entries stay put while it grows
 static const LoadedImage32* g_img32 = nullptr;
@@ -97,15 +103,23 @@ static bool LowCommit(void* at, size_t size) {
     return VirtualAlloc(at, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #endif
 }
-static HANDLE LowHeap() {
-    if (g_lowHeap) return g_lowHeap;
+// one heap on memory reserved below 2 GB (the biggest free area that fits from 'wants'); its range in lo/hi
+struct LowHeapArea {
+    HANDLE h;
+    uintptr_t lo, hi;
+};
+// a program marked large address aware (Batman): it may get memory from 2 to 4 GB as well, as on a 64-bit PC. The
+// bridge then keeps such addresses as they are (Widen32) instead of sign-extending every value
+static bool g_laa32 = false;
+static const uintptr_t kHighLo = 0x80100000, kHighHi = 0xFFE00000;   // (0x8000000x: registry root keys, kept negative)
+static LowHeapArea MakeLowHeap(std::initializer_list<size_t> wants, uintptr_t from = 0x20000000, uintptr_t to = 0x80000000) {
     typedef PVOID(NTAPI * create_t)(ULONG, PVOID, SIZE_T, SIZE_T, PVOID, PVOID);
-    auto create = (create_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCreateHeap");
+    static auto create = (create_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCreateHeap");
     // the 64-bit process has some of its own memory at random places below 2 GB: the biggest free area that fits
     size_t reserve = 0;
     uint8_t* region = nullptr;
-    for (size_t want : {768u << 20, 512u << 20, 256u << 20, 128u << 20})
-        for (uintptr_t at = 0x20000000; at + want < 0x80000000 && !region; at += 0x00400000)
+    for (size_t want : wants)
+        for (uintptr_t at = from; at + want < to && !region; at += 0x00400000)
             if (!NearTebs(at, want) && (region = (uint8_t*)VirtualAlloc((void*)at, want, MEM_RESERVE, PAGE_READWRITE))) reserve = want;
     // not HEAP_GROWABLE: a growable heap gives big blocks (over ~512 KB) memory of their own anywhere, above 4 GB too;
     // this one keeps every block inside the reserved area below 2 GB
@@ -123,9 +137,44 @@ static HANDLE LowHeap() {
     params.CommitRoutine = [](PVOID, PVOID* address, PSIZE_T size) -> LONG {
         return LowCommit(*address, *size) ? 0 : (LONG)0xC0000017;   // STATUS_NO_MEMORY
     };
-    if (create && region && LowCommit(region, 1 << 20)) g_lowHeap = create(0, region, reserve, 1 << 20, nullptr, &params);
-    Log("32-bit heap below 2 GB: %p (%zu MB)", g_lowHeap, reserve >> 20);
+    LowHeapArea a = {nullptr, (uintptr_t)region, (uintptr_t)region + reserve};
+    if (create && region && LowCommit(region, 1 << 20)) a.h = create(0, region, reserve, 1 << 20, nullptr, &params);
+    return a;
+}
+static HANDLE LowHeap() {
+    if (g_lowHeap) return g_lowHeap;
+    // above 0x50000000 first (more heaps come when it fills): below, one big free area stays for the program's own
+    // big blocks (Cars 2: 996 MB at start, which the first heap at 0x3c800000 split)
+    LowHeapArea a = MakeLowHeap({256u << 20, 128u << 20}, 0x50000000);
+    if (!a.h) a = MakeLowHeap({768u << 20, 512u << 20, 256u << 20, 128u << 20});
+    g_lowHeap = a.h;
+    Log("32-bit heap below 2 GB: %p (%zu MB)", g_lowHeap, (size_t)((a.hi - a.lo) >> 20));
     return g_lowHeap;
+}
+// MORE HEAPS when the first is full (the 64-bit process leaves no single big free area below 2 GB at times: Senjin
+// Aleste filled 256 MB with small blocks): each further one on its own reserved area; a block is freed, sized and
+// moved by the heap whose area holds it
+static std::mutex g_extraLock;
+static std::vector<LowHeapArea> g_extraHeaps;
+static HANDLE HeapOf(HANDLE heap, uint64_t p) {
+    uintptr_t at = (uintptr_t)(uint32_t)p;
+    std::lock_guard<std::mutex> l(g_extraLock);
+    for (const LowHeapArea& e : g_extraHeaps)
+        if (at >= e.lo && at < e.hi) return e.h;
+    return heap;
+}
+static void* ExtraHeapAlloc(DWORD flags, size_t size) {
+    std::lock_guard<std::mutex> l(g_extraLock);
+    for (const LowHeapArea& e : g_extraHeaps)
+        if (void* p = HeapAlloc(e.h, flags, size)) return p;
+    if (g_extraHeaps.size() >= 16) return nullptr;
+    LowHeapArea a = {};
+    if (g_laa32) a = MakeLowHeap({512u << 20, 256u << 20, 128u << 20, 64u << 20}, kHighLo, kHighHi);   // 2-4 GB first
+    if (!a.h) a = MakeLowHeap({256u << 20, 128u << 20, 64u << 20, 32u << 20});
+    if (!a.h) return nullptr;
+    g_extraHeaps.push_back(a);
+    Log("32-bit heap %zu more: %zu MB at %08llx", g_extraHeaps.size(), (size_t)((a.hi - a.lo) >> 20), (unsigned long long)a.lo);
+    return HeapAlloc(a.h, flags, size);
 }
 static uint64_t B_GetProcessHeap() { return (uint64_t)LowHeap(); }
 // BIG BLOCKS. Windows' heap gives a block over ~508 KB memory of its own, outside the heap's area (above 4 GB too,
@@ -136,6 +185,10 @@ static std::map<uint32_t, size_t> g_big;   // address -> size asked for
 static uint64_t B_VirtualAlloc(uint64_t addr, uint64_t size, uint64_t type, uint64_t prot);
 static uint64_t BigAlloc(size_t size) {
     uint64_t p = B_VirtualAlloc(0, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);   // (zeroed)
+    if (!p) {
+        static int told = 0;
+        if (told++ < 10) Log("32-bit big block of %zu KB: no memory (error %lu)", size >> 10, GetLastError());
+    }
     if (p) {
         std::lock_guard<std::mutex> l(g_bigLock);
         g_big[(uint32_t)p] = size;
@@ -161,27 +214,41 @@ static uint64_t B_HeapAlloc(uint64_t heap, uint64_t flags, uint64_t size) {
         if (told++ < 3) Log("32-bit HeapAlloc with no heap: the low heap instead");
         heap = (uint64_t)LowHeap();
     }
-    return (uint64_t)HeapAlloc((HANDLE)heap, (DWORD)flags, (SIZE_T)size);
+    void* r = HeapAlloc((HANDLE)heap, (DWORD)flags & ~HEAP_GENERATE_EXCEPTIONS, (SIZE_T)size);
+    if (!r && (HANDLE)heap == LowHeap()) r = ExtraHeapAlloc((DWORD)flags & ~HEAP_GENERATE_EXCEPTIONS, (size_t)size);
+    if (!r) {
+        static int told = 0;
+        if (told++ < 10) Log("32-bit HeapAlloc of %llu bytes (heap %p): no memory", (unsigned long long)size, (void*)heap);
+    }
+    return (uint64_t)r;
 }
+static uint64_t B_HeapFree(uint64_t heap, uint64_t flags, uint64_t p);
+// the loader's own memory for a 32-bit program (its copies, lock and object records): as the program's, from the first
+// heap, then the further ones (2-4 GB too) and big blocks; the first heap alone fills up in big games (Batman's race
+// loading: a lock's record could not be made and InitializeCriticalSection wrote to address 8)
+static void* LoaderAlloc(DWORD flags, size_t size) { return (void*)(uintptr_t)B_HeapAlloc((uint64_t)LowHeap(), flags, size); }
+static void LoaderFree(void* p) { B_HeapFree((uint64_t)LowHeap(), 0, (uint64_t)(uintptr_t)p); }
 static uint64_t B_HeapFree(uint64_t heap, uint64_t flags, uint64_t p) {
     if (!(uint32_t)p) return TRUE;
     if (BigSize(p)) {
         BigFree(p);
         return TRUE;
     }
-    return HeapFree((HANDLE)heap, (DWORD)flags, (void*)(uintptr_t)(uint32_t)p);
+    return HeapFree(HeapOf((HANDLE)heap, p), (DWORD)flags, (void*)(uintptr_t)(uint32_t)p);
 }
 static uint64_t B_HeapSize(uint64_t heap, uint64_t flags, uint64_t p) {
     if (size_t b = BigSize(p)) return b;
-    return HeapSize((HANDLE)heap, (DWORD)flags, (void*)(uintptr_t)(uint32_t)p);
+    return HeapSize(HeapOf((HANDLE)heap, p), (DWORD)flags, (void*)(uintptr_t)(uint32_t)p);
 }
 static uint64_t B_HeapReAlloc(uint64_t heap, uint64_t flags, uint64_t p, uint64_t size) {
     size_t old = BigSize(p);
+    heap = (uint64_t)HeapOf((HANDLE)heap, p);
     if (!old && size < kBigBlock)
-        return (uint64_t)HeapReAlloc((HANDLE)heap, (DWORD)flags, (void*)(uintptr_t)(uint32_t)p, (SIZE_T)size);
+        if (void* r = HeapReAlloc((HANDLE)heap, (DWORD)flags & ~HEAP_GENERATE_EXCEPTIONS, (void*)(uintptr_t)(uint32_t)p, (SIZE_T)size))
+            return (uint64_t)r;
     if (flags & 0x10) return 0;   // HEAP_REALLOC_IN_PLACE_ONLY
     if (!old) old = HeapSize((HANDLE)heap, 0, (void*)(uintptr_t)(uint32_t)p);
-    uint64_t n = B_HeapAlloc(heap, flags & 0x8 /*HEAP_ZERO_MEMORY*/, size);
+    uint64_t n = B_HeapAlloc((uint64_t)LowHeap(), flags & 0x8 /*HEAP_ZERO_MEMORY*/, size);
     if (!n) return 0;
     memcpy((void*)(uintptr_t)n, (void*)(uintptr_t)(uint32_t)p, old < size ? old : (size_t)size);
     if ((flags & 0x8) && size > old) memset((uint8_t*)(uintptr_t)n + old, 0, (size_t)(size - old));
@@ -191,18 +258,184 @@ static uint64_t B_HeapReAlloc(uint64_t heap, uint64_t flags, uint64_t p, uint64_
 static uint64_t B_HeapCreate(uint64_t, uint64_t, uint64_t) { return (uint64_t)LowHeap(); }
 static uint64_t B_HeapDestroy(uint64_t) { return TRUE; }
 static uint64_t B_LocalAlloc(uint64_t flags, uint64_t size) {
-    return (uint64_t)HeapAlloc(LowHeap(), (flags & 0x40) ? HEAP_ZERO_MEMORY : 0, (SIZE_T)(size ? size : 1));
+    return B_HeapAlloc((uint64_t)LowHeap(), (flags & 0x40) ? HEAP_ZERO_MEMORY : 0, size ? size : 1);
 }
 static uint64_t B_LocalFree(uint64_t p) {
-    if (p) HeapFree(LowHeap(), 0, (void*)(uintptr_t)p);
+    if ((uint32_t)p) B_HeapFree((uint64_t)LowHeap(), 0, p);
     return 0;
+}
+// FormatMessage for 32-bit programs: FORMAT_MESSAGE_ALLOCATE_BUFFER gives a 4-byte pointer on the low heap (the
+// 64-bit call put an 8-byte one above 4 GB into the program's 4-byte slot), and inserts are left as they are (a
+// 32-bit argument list is not a 64-bit one); Senjin Aleste prints a failed read's error with it
+static uint64_t FormatMessage32(bool wide, uint64_t flags, uint64_t src, uint64_t id, uint64_t lang, uint64_t buf, uint64_t size) {
+    DWORD f = (DWORD)flags & ~(DWORD)(0x100 /*ALLOCATE_BUFFER*/ | 0x2000 /*ARGUMENT_ARRAY*/);
+    f |= 0x200;   // FORMAT_MESSAGE_IGNORE_INSERTS
+    const void* from = (f & 0x400 /*FROM_STRING*/) || (f & 0x800 /*FROM_HMODULE*/) ? (const void*)(uintptr_t)(uint32_t)src : nullptr;
+    if ((f & 0x800) && !(f & 0x400)) {   // a 32-bit module's messages: not ours to read, the system's instead
+        f &= ~(DWORD)0x800;
+        f |= 0x1000;   // FROM_SYSTEM
+        from = nullptr;
+    }
+    wchar_t text[4096];
+    DWORD n = FormatMessageW(f, from, (DWORD)id, (DWORD)lang, text, 4096, nullptr);
+    if (!n) return 0;
+    std::string a;
+    if (!wide) {
+        int k = WideCharToMultiByte(CP_ACP, 0, text, (int)n, nullptr, 0, nullptr, nullptr);
+        a.assign(k, 0);
+        WideCharToMultiByte(CP_ACP, 0, text, (int)n, &a[0], k, nullptr, nullptr);
+    }
+    size_t chars = wide ? n : a.size(), unit = wide ? 2 : 1;
+    const void* data = wide ? (const void*)text : (const void*)a.data();
+    if (flags & 0x100) {   // ALLOCATE_BUFFER: buf is where the pointer goes
+        uint64_t p = B_LocalAlloc(0x40, (chars + 1) * unit);
+        if (!p || !(uint32_t)buf) return 0;
+        memcpy((void*)(uintptr_t)p, data, chars * unit);
+        *(uint32_t*)(uintptr_t)(uint32_t)buf = (uint32_t)p;
+        return chars;
+    }
+    if (!(uint32_t)buf || !size) return 0;
+    if (chars >= size) chars = (size_t)size - 1;
+    memcpy((void*)(uintptr_t)(uint32_t)buf, data, chars * unit);
+    memset((uint8_t*)(uintptr_t)(uint32_t)buf + chars * unit, 0, unit);
+    return chars;
+}
+static uint64_t B_FormatMessageA(uint64_t f, uint64_t src, uint64_t id, uint64_t lang, uint64_t buf, uint64_t size, uint64_t) {
+    return FormatMessage32(false, f, src, id, lang, buf, size);
+}
+static uint64_t B_FormatMessageW(uint64_t f, uint64_t src, uint64_t id, uint64_t lang, uint64_t buf, uint64_t size, uint64_t) {
+    return FormatMessage32(true, f, src, id, lang, buf, size);
+}
+// the rest of the Local / Global family on the same low heap (Batman's runtime grows a block with LocalReAlloc: the
+// real one on a block of ours corrupted the 64-bit process heap). Handles are the block addresses (LMEM_FIXED style),
+// so Lock / Handle give the address back.
+static uint64_t B_LocalReAlloc(uint64_t p, uint64_t size, uint64_t flags) {
+    if (!(uint32_t)p) return B_LocalAlloc(flags, size);
+    if (flags & 0x80) return p;   // LMEM_MODIFY: only the flags change
+    return B_HeapReAlloc((uint64_t)LowHeap(), (flags & 0x40) ? HEAP_ZERO_MEMORY : 0, p, size ? size : 1);
+}
+static uint64_t B_LocalSize(uint64_t p) { return (uint32_t)p ? B_HeapSize((uint64_t)LowHeap(), 0, p) : 0; }
+static uint64_t B_LocalLock(uint64_t p) { return (uint32_t)p; }
+static uint64_t B_LocalUnlock(uint64_t) { return FALSE; }   // (FALSE + no error: unlocked)
+static uint64_t B_LocalFlags(uint64_t) { return 0; }
+// activation contexts (MFC programs, Batman): the console has no side-by-side assemblies, so every context is the
+// default one. The real calls wrote 8-byte cookies / handles into the program's 4-byte slots, and DeactivateActCtx
+// then failed with a bad cookie (exception 0xc000000d).
+static uint64_t B_CreateActCtx(uint64_t) { return 0x0AC7C700; }
+static uint64_t B_ActivateActCtx(uint64_t, uint64_t cookie) {
+    if ((uint32_t)cookie) *(uint32_t*)(uintptr_t)(uint32_t)cookie = 1;
+    return TRUE;
+}
+static uint64_t B_DeactivateActCtx(uint64_t, uint64_t) { return TRUE; }
+static uint64_t B_ReleaseActCtx(uint64_t) { return 0; }
+// desktop colours and window drawing for MFC programs (Batman's MFC frame threw CResourceException when
+// GetSysColorBrush gave no brush): Windows' default colours, a made-up brush handle per colour, a made-up DC
+static uint64_t B_GetSysColor(uint64_t i) {
+    static const uint32_t k[31] = {0xC8C8C8, 0x000000, 0xD1B499, 0xDBCDBF, 0xF0F0F0, 0xFFFFFF, 0x646464, 0x000000,
+                                   0x000000, 0x000000, 0xB4B4B4, 0xFCF7F4, 0xABABAB, 0xD77800, 0xFFFFFF, 0xF0F0F0,
+                                   0xA0A0A0, 0x6D6D6D, 0x000000, 0x000000, 0xFFFFFF, 0x696969, 0xE3E3E3, 0x000000,
+                                   0xE1FFFF, 0x000000, 0xCC6600, 0xEAD1B9, 0xF2E4D7, 0xD77800, 0xF0F0F0};
+    return (uint32_t)i < 31 ? k[(uint32_t)i] : 0;
+}
+static uint64_t B_GetSysColorBrush(uint64_t i) { return 0x0B800000u + ((uint32_t)i & 0xFF) * 4; }
+static uint64_t B_GetWindowDC(uint64_t) { return 0x0DC00010; }
+static uint64_t B_RegisterClipboardFormat(uint64_t) {
+    static std::atomic<uint32_t> next{0xC100};
+    return next++;
+}
+// calls that write pointer-sized values: 4 bytes each for a 32-bit program (the real ones wrote 8 and overwrote the
+// caller's stack; Batman's job threads ended in a crash after GetProcessAffinityMask)
+static uint64_t B_GetProcessAffinityMask(uint64_t h, uint64_t proc, uint64_t sys) {
+    DWORD_PTR p = 0, s = 0;
+    BOOL ok = GetProcessAffinityMask((HANDLE)(intptr_t)(int32_t)h, &p, &s);
+    if (!ok) p = s = 1;
+    if ((uint32_t)proc) *(uint32_t*)(uintptr_t)(uint32_t)proc = (uint32_t)p;
+    if ((uint32_t)sys) *(uint32_t*)(uintptr_t)(uint32_t)sys = (uint32_t)s;
+    return TRUE;
+}
+static uint64_t B_GetProcessWorkingSetSize(uint64_t, uint64_t mn, uint64_t mx) {
+    if ((uint32_t)mn) *(uint32_t*)(uintptr_t)(uint32_t)mn = 200u << 10;
+    if ((uint32_t)mx) *(uint32_t*)(uintptr_t)(uint32_t)mx = 1380u << 10;
+    return TRUE;
+}
+static uint64_t B_SetProcessWorkingSetSize(uint64_t, uint64_t, uint64_t) { return TRUE; }
+static uint64_t B_VirtualQuery(uint64_t at, uint64_t out, uint64_t len) {
+    MEMORY_BASIC_INFORMATION mi = {};
+    if (len < 28 || !(uint32_t)out || !VirtualQuery((void*)(uintptr_t)(uint32_t)at, &mi, sizeof mi)) return 0;
+    uint32_t* o = (uint32_t*)(uintptr_t)(uint32_t)out;   // MEMORY_BASIC_INFORMATION32
+    uint64_t size = mi.RegionSize, base = (uint64_t)mi.BaseAddress;
+    if (base + size > 0x100000000ull) size = base < 0x100000000ull ? 0x100000000ull - base : 0;
+    o[0] = (uint32_t)base;
+    o[1] = (uint32_t)(uintptr_t)mi.AllocationBase;
+    o[2] = mi.AllocationProtect;
+    o[3] = (uint32_t)size;
+    o[4] = mi.State;
+    o[5] = mi.Protect;
+    o[6] = mi.Type;
+    return 28;
+}
+// VirtualQueryEx on this process (Sega's APM3 stand-in walks the program's memory with it): as VirtualQuery
+static uint64_t B_VirtualQueryEx(uint64_t, uint64_t at, uint64_t out, uint64_t len) { return B_VirtualQuery(at, out, len); }
+// font lists (MFC asks whether a font is there): the callback would get 64-bit structures; none listed instead
+static uint64_t B_EnumFonts4(uint64_t, uint64_t, uint64_t, uint64_t) { return 1; }
+static uint64_t B_EnumFonts5(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return 1; }
+static uint64_t B_GetCurrentActCtx(uint64_t h) {
+    if ((uint32_t)h) *(uint32_t*)(uintptr_t)(uint32_t)h = 0;
+    return TRUE;
+}
+static uint64_t B_FindActCtxSection(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+    SetLastError(14007);   // ERROR_SXS_KEY_NOT_FOUND
+    return FALSE;
+}
+static uint64_t B_QueryActCtxW(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
 }
 static uint64_t B_VirtualAlloc(uint64_t addr, uint64_t size, uint64_t type, uint64_t prot) {
     if (addr) return (uint64_t)VirtualAlloc((void*)(uintptr_t)addr, (SIZE_T)size, (DWORD)type, (DWORD)prot);
     size = (size + 0xFFFF) & ~0xFFFFull;
+    if (g_laa32)   // 2-4 GB first: what is below 2 GB stays for the heaps and the bridge's own memory
+        for (uintptr_t at = kHighLo; at + size < kHighHi; at += 0x10000)
+            if (!NearTebs(at, (size_t)size))
+                if (void* p = VirtualAlloc((void*)at, (SIZE_T)size, (DWORD)type | MEM_RESERVE, (DWORD)prot)) return (uint64_t)p;
     for (uintptr_t at = 0x50000000; at + size < 0x80000000; at += 0x10000)
         if (!NearTebs(at, (size_t)size))
             if (void* p = VirtualAlloc((void*)at, (SIZE_T)size, (DWORD)type | MEM_RESERVE, (DWORD)prot)) return (uint64_t)p;
+    // anywhere below 2 GB: a block bigger than 1.25 GB to 2 GB holds (Cars 2's 996 MB game heap at start), or that
+    // part is full
+    for (uintptr_t at = 0x00400000; at + size < 0x80000000; at += 0x10000)
+        if (!NearTebs(at, (size_t)size))
+            if (void* p = VirtualAlloc((void*)at, (SIZE_T)size, (DWORD)type | MEM_RESERVE, (DWORD)prot)) {
+                Log("32-bit VirtualAlloc of %llu MB: at %p (below the usual place)", (unsigned long long)(size >> 20), p);
+                return (uint64_t)p;
+            }
+    DWORD why = GetLastError();
+    {   // the same as a plain reservation, to tell "no room" from "no memory to commit"
+        void* r = VirtualAlloc((void*)0x01c30000, (SIZE_T)size, MEM_RESERVE, PAGE_READWRITE);
+        Log("32-bit VirtualAlloc of %llu MB (type 0x%x, protect 0x%x): error %lu; reserving it at 01c30000: %s (%lu)",
+            (unsigned long long)(size >> 20), (unsigned)type, (unsigned)prot, why, r ? "ok" : "failed", r ? 0ul : GetLastError());
+        if (r) VirtualFree(r, 0, MEM_RELEASE);
+    }
+    Log("32-bit VirtualAlloc of %llu MB: no room below %s; what is there:", (unsigned long long)(size >> 20), g_laa32 ? "4 GB" : "2 GB");
+    for (uintptr_t at = 0x10000; at < 0x80000000;) {   // the low 2 GB, in runs (used or free) of 16 MB or more
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void*)at, &mi, sizeof mi)) break;
+        uintptr_t base = (uintptr_t)mi.AllocationBase ? (uintptr_t)mi.AllocationBase : (uintptr_t)mi.BaseAddress;
+        size_t len = mi.RegionSize;
+        if (mi.State != MEM_FREE) {   // the whole reservation
+            uintptr_t e = at;
+            for (;;) {
+                MEMORY_BASIC_INFORMATION m2;
+                if (!VirtualQuery((void*)e, &m2, sizeof m2) || m2.AllocationBase != mi.AllocationBase) break;
+                e = (uintptr_t)m2.BaseAddress + m2.RegionSize;
+            }
+            len = e - at;
+        }
+        if (len >= (16u << 20)) Log("  %08llx-%08llx %4llu MB %s", (unsigned long long)at, (unsigned long long)(at + len),
+                                    (unsigned long long)(len >> 20), mi.State == MEM_FREE ? "free" : "used");
+        (void)base;
+        at += len;
+    }
     return 0;
 }
 // strings the 64-bit side keeps (maybe above 4 GB): a copy below 4 GB
@@ -223,7 +456,7 @@ static uint64_t B_GetCommandLineW() {
     static wchar_t* low = nullptr;
     if (!low) {
         const wchar_t* c = ProgramCommandLine();
-        low = (wchar_t*)HeapAlloc(LowHeap(), 0, (wcslen(c) + 1) * 2);
+        low = (wchar_t*)LoaderAlloc(0, (wcslen(c) + 1) * 2);
         wcscpy(low, c);
     }
     return (uint64_t)low;
@@ -233,7 +466,7 @@ static uint64_t B_GetCommandLineA() {
     if (!low) {
         const wchar_t* c = ProgramCommandLine();
         int n = WideCharToMultiByte(CP_ACP, 0, c, -1, nullptr, 0, nullptr, nullptr);
-        low = (char*)HeapAlloc(LowHeap(), 0, n);
+        low = (char*)LoaderAlloc(0, n);
         WideCharToMultiByte(CP_ACP, 0, c, -1, low, n, nullptr, nullptr);
     }
     return (uint64_t)low;
@@ -382,14 +615,14 @@ static uint64_t B_DirectDrawCreateEx32(uint64_t, uint64_t out, uint64_t, uint64_
     static uint32_t obj = 0;
     if (!obj) {
         const int kSlots = 30;
-        uint32_t* vt = (uint32_t*)HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, 4 * (kSlots + 1));
+        uint32_t* vt = (uint32_t*)LoaderAlloc(HEAP_ZERO_MEMORY, 4 * (kSlots + 1));
         uint32_t notImpl = BridgeThunk32("ddraw 7.(not implemented)", (void*)DD_NotImpl, 1, false);
         for (int i = 0; i < kSlots; i++) vt[i] = notImpl;
         vt[0] = BridgeThunk32("ddraw 7.QueryInterface", (void*)DD_QueryInterface, 3, false);
         vt[1] = BridgeThunk32("ddraw 7.AddRef", (void*)DD_AddRef, 1, false);
         vt[2] = BridgeThunk32("ddraw 7.Release", (void*)DD_Release, 1, false);
         vt[23] = BridgeThunk32("ddraw 7.GetAvailableVidMem", (void*)DD_GetAvailableVidMem, 4, false);
-        uint32_t* o = (uint32_t*)HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, 16);
+        uint32_t* o = (uint32_t*)LoaderAlloc(HEAP_ZERO_MEMORY, 16);
         o[0] = (uint32_t)(uintptr_t)vt;
         obj = (uint32_t)(uintptr_t)o;
         Log("32-bit DirectDraw 7: an object of ours (video memory questions only)");
@@ -467,6 +700,23 @@ static uint64_t B_SetupDiEnumDeviceInfo(uint64_t h, uint64_t index, uint64_t inf
     return TRUE;
 }
 static uint64_t B_SetupDiDestroyDeviceInfoList(uint64_t) { return TRUE; }
+// the wide-character device lists (Batman looks for its USB I/O board by HID / interface class): none here
+static uint64_t B_SetupDiGetClassDevsW(uint64_t, uint64_t, uint64_t, uint64_t) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0xFFFFFFFFu;   // INVALID_HANDLE_VALUE
+}
+static uint64_t B_SetupDiGetClassDevsExW(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0xFFFFFFFFu;
+}
+static uint64_t B_HidD_GetHidGuid(uint64_t out) {
+    static const GUID kHid = {0x4D1E55B2, 0xF16F, 0x11CF, {0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30}};
+    if ((uint32_t)out) memcpy((void*)(uintptr_t)(uint32_t)out, &kHid, sizeof kHid);
+    return 0;
+}
+static uint64_t B_HidFalse1(uint64_t) { return FALSE; }
+static uint64_t B_HidFalse2(uint64_t, uint64_t) { return FALSE; }
+static uint64_t B_HidP_GetCaps(uint64_t, uint64_t) { return 0xC0110001u; }   // HIDP_STATUS_INVALID_PREPARSED_DATA
 static uint64_t B_SetupDiFalse7(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
     SetLastError(ERROR_INVALID_DATA);
     return FALSE;
@@ -485,7 +735,7 @@ static uint64_t B_CM_Get_Device_ID_ExA(uint64_t, uint64_t buf, uint64_t len, uin
 // SECURITY_ATTRIBUTES is not the 64-bit layout either). Names lose "Global\" (an app has no global namespace).
 static uint64_t B_AllocateAndInitializeSid(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                                            uint64_t, uint64_t, uint64_t out) {
-    if ((uint32_t)out) *(uint32_t*)(uintptr_t)(uint32_t)out = (uint32_t)(uintptr_t)HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, 16);
+    if ((uint32_t)out) *(uint32_t*)(uintptr_t)(uint32_t)out = (uint32_t)(uintptr_t)LoaderAlloc(HEAP_ZERO_MEMORY, 16);
     return TRUE;
 }
 static uint64_t B_FreeSid(uint64_t) { return 0; }
@@ -527,7 +777,7 @@ static uint64_t B_CreateSemaphoreW32(uint64_t, uint64_t i, uint64_t m, uint64_t 
 // and size the window shims give (MonitorFromWindow, GetMonitorInfo)
 uint32_t Call32(uint32_t func, const uint32_t* args, int n);
 static uint64_t B_EnumDisplayMonitors32(uint64_t, uint64_t, uint64_t fn, uint64_t data) {
-    static RECT* r = (RECT*)HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, sizeof(RECT));
+    static RECT* r = (RECT*)LoaderAlloc(HEAP_ZERO_MEMORY, sizeof(RECT));
     struct {
         DWORD cbSize;
         RECT rcMonitor, rcWork;
@@ -577,6 +827,22 @@ static uint64_t B_FreeLibrary(uint64_t);
 static uint64_t B_GetModuleHandleW(uint64_t name);
 static uint64_t B_GetModuleFileNameA(uint64_t, uint64_t, uint64_t);
 static uint64_t B_GetModuleInformation(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_EnumProcessModules(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_SetFilePointerEx(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_SetFileValidData(uint64_t, uint64_t, uint64_t);
+static uint64_t B_BCryptOpenAlgorithmProvider(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_BCryptCloseAlgorithmProvider(uint64_t, uint64_t);
+static uint64_t B_BCryptSetProperty(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_BCryptGetProperty(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_BCryptGenerateSymmetricKey(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_BCryptEncrypt(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_BCryptDecrypt(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_BCryptDestroyKey(uint64_t);
+static uint64_t B_BCryptGenRandom(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t B_RtlGenRandom32(uint64_t, uint64_t);
+static uint64_t B_CreateDirectoryA32(uint64_t, uint64_t);
+static uint64_t B_CreateDirectoryW32(uint64_t, uint64_t);
+static uint64_t B_EnumProcessModulesEx(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 static uint64_t B_GetModuleFileNameW(uint64_t, uint64_t, uint64_t);
 static uint64_t B_GetProcAddress(uint64_t mod, uint64_t name);
 
@@ -592,9 +858,60 @@ struct Known {
 static uint64_t B_CoInitialize32(uint64_t) { return 0; }
 static uint64_t B_CoInitializeEx32(uint64_t, uint64_t) { return 0; }
 static uint64_t B_CoUninitialize32() { return 0; }
+// IMMDeviceEnumerator for 32-bit programs: one that knows no audio devices. Batman sets the master volume through it
+// without checking CoCreateInstance's answer (a null enumerator crashed it); with this one GetDefaultAudioEndpoint
+// says "not found" and the game skips the volume.
+uint32_t BridgeFunction32(void* target, int args, const std::string& name);
+void* Alloc32(size_t size);
+static uint64_t MMD_QueryInterface(uint64_t, uint64_t, uint64_t ppv) {
+    if ((uint32_t)ppv) *(uint32_t*)(uintptr_t)(uint32_t)ppv = 0;
+    return 0x80004002;   // E_NOINTERFACE
+}
+static uint64_t MMD_AddRef(uint64_t) { return 1; }
+static uint64_t MMD_NotFound3(uint64_t, uint64_t, uint64_t, uint64_t pp) {
+    if ((uint32_t)pp) *(uint32_t*)(uintptr_t)(uint32_t)pp = 0;
+    return 0x80070490;   // E_NOTFOUND
+}
+static uint64_t MMD_NotFound2(uint64_t, uint64_t, uint64_t pp) {
+    if ((uint32_t)pp) *(uint32_t*)(uintptr_t)(uint32_t)pp = 0;
+    return 0x80070490;
+}
+static uint64_t MMD_Ok1(uint64_t, uint64_t) { return 0; }
+static uint32_t NoAudioDevices32() {
+    static uint32_t obj = [] {
+        uint32_t* vt = (uint32_t*)Alloc32(8 * 4);
+        vt[0] = BridgeFunction32((void*)MMD_QueryInterface, 3, "IMMDeviceEnumerator.QueryInterface");
+        vt[1] = BridgeFunction32((void*)MMD_AddRef, 1, "IMMDeviceEnumerator.AddRef");
+        vt[2] = BridgeFunction32((void*)MMD_AddRef, 1, "IMMDeviceEnumerator.Release");
+        vt[3] = BridgeFunction32((void*)MMD_NotFound3, 4, "IMMDeviceEnumerator.EnumAudioEndpoints");
+        vt[4] = BridgeFunction32((void*)MMD_NotFound3, 4, "IMMDeviceEnumerator.GetDefaultAudioEndpoint");
+        vt[5] = BridgeFunction32((void*)MMD_NotFound2, 3, "IMMDeviceEnumerator.GetDevice");
+        vt[6] = BridgeFunction32((void*)MMD_Ok1, 2, "IMMDeviceEnumerator.RegisterEndpointNotificationCallback");
+        vt[7] = BridgeFunction32((void*)MMD_Ok1, 2, "IMMDeviceEnumerator.UnregisterEndpointNotificationCallback");
+        uint32_t* o = (uint32_t*)Alloc32(8);
+        o[0] = (uint32_t)(uintptr_t)vt;
+        return (uint32_t)(uintptr_t)o;
+    }();
+    return obj;
+}
+static std::string ModNameAt32(uint32_t at);
+static uint32_t Caller32();
+static std::string Lower(std::string s);
 static uint64_t B_CoCreateInstance32(uint64_t clsid, uint64_t, uint64_t, uint64_t, uint64_t out) {
     if ((uint32_t)out) *(uint32_t*)(uintptr_t)(uint32_t)out = 0;
     const GUID* g = (const GUID*)(uintptr_t)(uint32_t)clsid;
+    static const GUID kMMDeviceEnumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
+    if (g && IsEqualGUID(*g, kMMDeviceEnumerator) && (uint32_t)out && !Lower(ModNameAt32(Caller32())).compare(0, 6, "fmodex")) {
+        // FMOD Ex takes WASAPI whenever the device list is there, and an empty one fails its start (no drivers); without
+        // it, it plays through DirectSound (our dsound.dll, XAudio2)
+        Log("32-bit fmodex.dll asks for the audio device list: not there (it then uses DirectSound)");
+        return 0x80040154;   // REGDB_E_CLASSNOTREG
+    }
+    if (g && IsEqualGUID(*g, kMMDeviceEnumerator) && (uint32_t)out) {
+        *(uint32_t*)(uintptr_t)(uint32_t)out = NoAudioDevices32();
+        Log("32-bit program asks for the audio device list: one with no devices");
+        return 0;
+    }
     if (g)
         Log("32-bit program asks for COM class {%08lX-%04X-%04X-%02X%02X-...}: not there", g->Data1, g->Data2, g->Data3,
             g->Data4[0], g->Data4[1]);
@@ -633,16 +950,239 @@ static const char* KonamiSave(const char* n, std::string& buf) {
     std::string alt = std::string("save") + (n + 2);
     std::wstring w(alt.begin(), alt.end());
     std::wstring dir = w.substr(0, w.find_last_of(L"\\/"));
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExFromAppW(w.c_str(), GetFileExInfoStandard, &fa) &&
-        !GetFileAttributesExFromAppW(dir.c_str(), GetFileExInfoStandard, &fa))
+    // a game played from the NAS: "save/..." is on the share, which only the NAS layer can see (before 12-13 this
+    // looked on the console alone, so NAS games never found their save: Contra wrote a fresh one, clock not set)
+    auto there = [](const std::wstring& p) {
+        if (NetFsOn())
+            if (void* f = FindNetFsShim("kernel32.dll", "GetFileAttributesW"))
+                if (((DWORD(WINAPI*)(LPCWSTR))f)(p.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        return GetFileAttributesExFromAppW(p.c_str(), GetFileExInfoStandard, &fa) != FALSE;
+    };
+    if (!there(w) && !there(dir))
         return n;
     static int told = 0;
     if (told++ < 3) Log("save folder: %s -> %s", n, alt.c_str());
     buf = alt;
     return buf.c_str();
 }
+// (testing) env ARCADE_LOG_OPENS: every file a 32-bit program opens, and the answer
+static bool LogOpens() {
+    static const bool on = GetEnvironmentVariableA("ARCADE_LOG_OPENS", nullptr, 0) > 0;
+    return on;
+}
+static uint64_t B_CreateFileA2(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static std::wstring g_ours32;   // the package's x86 folder (with a backslash)
+const std::wstring& ProgramPathW();
+// a settings file one game's helper DLL reads from the game's folder, which lacks it: the package's copy in
+// x86\games\<program name> (Dragon Dance: dxwrapper reads dxwrapper.ini next to the program, not next to itself)
+static std::string HelperFileFor32(const char* n) {
+    if (!n || g_ours32.empty()) return {};
+    std::string a = n;
+    size_t k = a.find_last_of("\\/");
+    std::string file = a.substr(k == std::string::npos ? 0 : k + 1);
+    if (file.size() < 5 || _stricmp(file.c_str() + file.size() - 4, ".ini")) return {};
+    const std::wstring& prog = ProgramPathW();
+    size_t p = prog.find_last_of(L"\\/");
+    std::wstring stem = prog.substr(p == std::wstring::npos ? 0 : p + 1);
+    if (size_t d = stem.find_last_of(L'.'); d != std::wstring::npos) stem.resize(d);
+    std::wstring w = g_ours32 + L"games\\" + stem + L"\\" + std::wstring(file.begin(), file.end());
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (stem.empty() || !GetFileAttributesExFromAppW(w.c_str(), GetFileExInfoStandard, &fa)) return {};
+    std::string out;
+    for (wchar_t c : w) out += (char)c;
+    return out;
+}
+// work started with an OVERLAPPED that would finish later: waited for (the I/O board's own answer for its handles)
+static BOOL WaitOv32(HANDLE h, OVERLAPPED* o, DWORD* k) {
+    typedef BOOL(WINAPI * gor_t)(HANDLE, OVERLAPPED*, DWORD*, BOOL);
+    gor_t f = (gor_t)FindShim("kernel32.dll", "GetOverlappedResult");
+    return f ? f(h, o, k, TRUE) : GetOverlappedResult(h, o, k, TRUE);
+}
+// ReadFile: the NAS shim or Windows' own; a handle the console calls not valid gives ERROR_INVALID_HANDLE instead
+// of the exception a UWP app's strict handle checks raise (logged)
+static uint64_t B_ReadFile32(uint64_t h, uint64_t buf, uint64_t n, uint64_t got, uint64_t ov) {
+    typedef BOOL(WINAPI * rf_t)(HANDLE, void*, DWORD, DWORD*, void*);
+    static rf_t real = (rf_t)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "ReadFile");
+    rf_t f = real;
+    if (void* sh = FindShim("kernel32.dll", "ReadFile")) f = (rf_t)sh;   // the NAS, the I/O board (as before)
+    HANDLE hh = (HANDLE)(intptr_t)(int32_t)(uint32_t)h;
+    BOOL ok = FALSE;
+    DWORD err = 0;
+    // a 32-bit OVERLAPPED (20 bytes: Internal, InternalHigh, Offset, OffsetHigh, hEvent) is not the 64-bit one (32
+    // bytes): its event read from the wrong place was a made-up handle (Cars 2 reads every file at an offset so).
+    // Ours, then the result written back; a read that would finish later is waited for here
+    uint32_t* o32 = (uint32_t*)(uintptr_t)(uint32_t)ov;
+    OVERLAPPED o64 = {};
+    if (o32) {
+        o64.Offset = o32[2], o64.OffsetHigh = o32[3];
+        o64.hEvent = (HANDLE)(intptr_t)(int32_t)o32[4];
+    }
+    __try {
+        ok = f(hh, (void*)(uintptr_t)(uint32_t)buf, (DWORD)n, (DWORD*)(uintptr_t)(uint32_t)got, o32 ? &o64 : nullptr);
+        if (!ok) err = GetLastError();
+        if (o32 && !ok && err == ERROR_IO_PENDING) {
+            DWORD k = 0;
+            ok = WaitOv32(hh, &o64, &k);
+            err = ok ? 0 : GetLastError();
+            if (ok && got) *(DWORD*)(uintptr_t)(uint32_t)got = k;
+        }
+        if (o32) o32[0] = (uint32_t)o64.Internal, o32[1] = (uint32_t)o64.InternalHigh;
+    } __except (GetExceptionCode() == 0xC0000008 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        err = ERROR_INVALID_HANDLE;
+    }
+    // done here (it never stays pending): its event set as well, whatever the file (a game that waits on the event
+    // and not on the handle then goes on)
+    if (o32 && o64.hEvent && (ok || err == ERROR_HANDLE_EOF)) SetEvent(o64.hEvent);
+    static int told = 0;
+    if ((err == ERROR_INVALID_HANDLE || LogOpens()) && told++ < (LogOpens() ? 400 : 20))
+        Log("32-bit ReadFile handle %08x, %u bytes, overlapped %08x -> %s (%lu) [thread %lu]", (uint32_t)h, (unsigned)n,
+            (uint32_t)ov, ok ? "ok" : "failed", err, GetCurrentThreadId());
+    if (!ok) SetLastError(err);
+    return ok;
+}
+// --- 32-bit OVERLAPPED (20 bytes) <-> 64-bit (32 bytes) -------------------------------------------------------
+// The layouts differ (Internal/InternalHigh/hEvent are pointer-sized): handed on as they are, Windows read the event
+// from the wrong place (a made-up handle) and GetOverlappedResult took the file offset for the byte count, which broke
+// every game that loads its files in the background with OVERLAPPED reads (Cars 2). Each call gets a 64-bit copy and
+// the result is written back; work that would finish later is waited for in the call (the game then sees it done).
+static void Ov32To64(const uint32_t* o32, OVERLAPPED& o) {
+    o = {};
+    if (!o32) return;
+    o.Internal = o32[0], o.InternalHigh = o32[1], o.Offset = o32[2], o.OffsetHigh = o32[3];
+    o.hEvent = (HANDLE)(intptr_t)(int32_t)o32[4];
+}
+static void Ov64To32(const OVERLAPPED& o, uint32_t* o32) {
+    if (o32) o32[0] = (uint32_t)o.Internal, o32[1] = (uint32_t)o.InternalHigh;
+}
+static uint64_t B_GetOverlappedResult32(uint64_t h, uint64_t ov, uint64_t done, uint64_t wait) {
+    uint32_t* o32 = (uint32_t*)(uintptr_t)(uint32_t)ov;
+    if (!o32) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    typedef BOOL(WINAPI * gor_t)(HANDLE, OVERLAPPED*, DWORD*, BOOL);
+    static gor_t real = (gor_t)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetOverlappedResult");
+    gor_t f = real;
+    if (void* sh = FindShim("kernel32.dll", "GetOverlappedResult")) f = (gor_t)sh;
+    OVERLAPPED o;
+    Ov32To64(o32, o);
+    DWORD k = 0;
+    BOOL ok = FALSE;
+    __try {
+        ok = f((HANDLE)(intptr_t)(int32_t)(uint32_t)h, &o, &k, (BOOL)wait);
+    } __except (GetExceptionCode() == 0xC0000008 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    DWORD err = ok ? 0 : GetLastError();
+    Ov64To32(o, o32);
+    if (done) *(DWORD*)(uintptr_t)(uint32_t)done = k;
+    if (!ok) SetLastError(err);
+    return ok;
+}
+static uint64_t B_GetOverlappedResultEx32(uint64_t h, uint64_t ov, uint64_t done, uint64_t ms, uint64_t) {
+    return B_GetOverlappedResult32(h, ov, done, (DWORD)ms != 0);
+}
+static uint64_t B_DeviceIoControl32(uint64_t h, uint64_t code, uint64_t in, uint64_t inSize, uint64_t out, uint64_t outSize,
+                                    uint64_t ret, uint64_t ov) {
+    typedef BOOL(WINAPI * dic_t)(HANDLE, DWORD, void*, DWORD, void*, DWORD, DWORD*, OVERLAPPED*);
+    static dic_t real = (dic_t)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "DeviceIoControl");
+    dic_t f = real;
+    if (void* sh = FindShim("kernel32.dll", "DeviceIoControl")) f = (dic_t)sh;
+    HANDLE hh = (HANDLE)(intptr_t)(int32_t)(uint32_t)h;
+    uint32_t* o32 = (uint32_t*)(uintptr_t)(uint32_t)ov;
+    OVERLAPPED o;
+    Ov32To64(o32, o);
+    BOOL ok = FALSE;
+    DWORD err = 0;
+    __try {
+        ok = f(hh, (DWORD)code, (void*)(uintptr_t)(uint32_t)in, (DWORD)inSize, (void*)(uintptr_t)(uint32_t)out, (DWORD)outSize,
+               (DWORD*)(uintptr_t)(uint32_t)ret, o32 ? &o : nullptr);
+        if (!ok) err = GetLastError();
+        if (o32 && !ok && err == ERROR_IO_PENDING) {
+            DWORD k = 0;
+            ok = WaitOv32(hh, &o, &k);
+            err = ok ? 0 : GetLastError();
+            if (ok && ret) *(DWORD*)(uintptr_t)(uint32_t)ret = k;
+        }
+        Ov64To32(o, o32);
+    } __except (GetExceptionCode() == 0xC0000008 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        err = ERROR_INVALID_HANDLE;
+    }
+    if (!ok) SetLastError(err);
+    return ok;
+}
+static uint64_t B_LockFileEx32(uint64_t h, uint64_t flags, uint64_t, uint64_t lo, uint64_t hi, uint64_t ov) {
+    OVERLAPPED o;
+    uint32_t* o32 = (uint32_t*)(uintptr_t)(uint32_t)ov;
+    Ov32To64(o32, o);
+    BOOL ok = LockFileEx((HANDLE)(intptr_t)(int32_t)(uint32_t)h, (DWORD)flags, 0, (DWORD)lo, (DWORD)hi, &o);
+    Ov64To32(o, o32);
+    return ok;
+}
+static uint64_t B_UnlockFileEx32(uint64_t h, uint64_t, uint64_t lo, uint64_t hi, uint64_t ov) {
+    OVERLAPPED o;
+    uint32_t* o32 = (uint32_t*)(uintptr_t)(uint32_t)ov;
+    Ov32To64(o32, o);
+    BOOL ok = UnlockFileEx((HANDLE)(intptr_t)(int32_t)(uint32_t)h, 0, (DWORD)lo, (DWORD)hi, &o);
+    Ov64To32(o, o32);
+    return ok;
+}
+// WriteFile: as ReadFile, its 32-bit OVERLAPPED turned into ours
+static uint64_t B_WriteFile32(uint64_t h, uint64_t buf, uint64_t n, uint64_t done, uint64_t ov) {
+    typedef BOOL(WINAPI * wf_t)(HANDLE, const void*, DWORD, DWORD*, void*);
+    static wf_t real = (wf_t)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "WriteFile");
+    wf_t f = real;
+    if (void* sh = FindShim("kernel32.dll", "WriteFile")) f = (wf_t)sh;
+    HANDLE hh = (HANDLE)(intptr_t)(int32_t)(uint32_t)h;
+    uint32_t* o32 = (uint32_t*)(uintptr_t)(uint32_t)ov;
+    OVERLAPPED o64 = {};
+    if (o32) {
+        o64.Offset = o32[2], o64.OffsetHigh = o32[3];
+        o64.hEvent = (HANDLE)(intptr_t)(int32_t)o32[4];
+    }
+    BOOL ok = FALSE;
+    DWORD err = 0;
+    __try {
+        ok = f(hh, (const void*)(uintptr_t)(uint32_t)buf, (DWORD)n, (DWORD*)(uintptr_t)(uint32_t)done, o32 ? &o64 : nullptr);
+        if (!ok) err = GetLastError();
+        if (o32 && !ok && err == ERROR_IO_PENDING) {
+            DWORD k = 0;
+            ok = WaitOv32(hh, &o64, &k);
+            err = ok ? 0 : GetLastError();
+            if (ok && done) *(DWORD*)(uintptr_t)(uint32_t)done = k;
+        }
+        if (o32) o32[0] = (uint32_t)o64.Internal, o32[1] = (uint32_t)o64.InternalHigh;
+    } __except (GetExceptionCode() == 0xC0000008 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        err = ERROR_INVALID_HANDLE;
+    }
+    if (!ok) SetLastError(err);
+    return ok;
+}
 static uint64_t B_CreateFileA(uint64_t name, uint64_t acc, uint64_t share, uint64_t, uint64_t disp, uint64_t flags, uint64_t) {
+    if (!(acc & GENERIC_WRITE) && disp == OPEN_EXISTING) {
+        std::string helper = HelperFileFor32((const char*)(uintptr_t)(uint32_t)name);
+        if (!helper.empty()) {
+            uint64_t r = B_CreateFileA2(name, acc, share, disp, flags, 0);
+            if (r != 0xFFFFFFFFull) return r;
+            static int told = 0;
+            if (told++ < 5) Log("32-bit program reads %s: the package's copy", helper.c_str());
+            HANDLE h = CreateFile2FromAppW(std::wstring(helper.begin(), helper.end()).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                           OPEN_EXISTING, nullptr);
+            return h == INVALID_HANDLE_VALUE ? 0xFFFFFFFFull : (uint64_t)(uint32_t)(uintptr_t)h;
+        }
+    }
+    if (LogOpens()) {
+        uint64_t r = B_CreateFileA2(name, acc, share, disp, flags, 0);
+        Log("32-bit open %s (access 0x%x, share 0x%x, disp %u, flags 0x%x) -> %08x [thread %lu]",
+            name ? (const char*)(uintptr_t)(uint32_t)name : "(null)", (unsigned)acc, (unsigned)share, (unsigned)disp,
+            (unsigned)flags, (uint32_t)r, GetCurrentThreadId());
+        return r;
+    }
+    return B_CreateFileA2(name, acc, share, disp, flags, 0);
+}
+static uint64_t B_CreateFileA2(uint64_t name, uint64_t acc, uint64_t share, uint64_t disp, uint64_t flags, uint64_t) {
     const char* n = (const char*)(uintptr_t)(uint32_t)name;
     std::string cab;
     if (RedirectCabinetPath(n, cab)) n = cab.c_str();
@@ -668,7 +1208,17 @@ static uint64_t B_CreateFileA(uint64_t name, uint64_t acc, uint64_t share, uint6
     }
     return (uint64_t)(uint32_t)(uintptr_t)h;
 }
+static uint64_t B_CreateFileW2(uint64_t name, uint64_t acc, uint64_t share, uint64_t disp, uint64_t flags);
 static uint64_t B_CreateFileW(uint64_t name, uint64_t acc, uint64_t share, uint64_t, uint64_t disp, uint64_t flags, uint64_t) {
+    uint64_t r = B_CreateFileW2(name, acc, share, disp, flags);
+    if (LogOpens()) {
+        char a[MAX_PATH] = "(null)";
+        if ((uint32_t)name) WideCharToMultiByte(CP_UTF8, 0, (const wchar_t*)(uintptr_t)(uint32_t)name, -1, a, MAX_PATH, nullptr, nullptr);
+        Log("32-bit open (W) %s (access 0x%x, disp %u) -> %08x", a, (unsigned)acc, (unsigned)disp, (uint32_t)r);
+    }
+    return r;
+}
+static uint64_t B_CreateFileW2(uint64_t name, uint64_t acc, uint64_t share, uint64_t disp, uint64_t flags) {
     const wchar_t* n = (const wchar_t*)(uintptr_t)(uint32_t)name;
     std::wstring cabW;
     if (n) {
@@ -840,6 +1390,24 @@ static uint64_t B_RegDeleteValueA(uint64_t k, uint64_t name) {
     return it != g_reg.end() && it->second.erase(RegLower(RegA(name))) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
 static uint64_t B_RegFlushKey(uint64_t) { return ERROR_SUCCESS; }
+// RegGetValue (key, subkey, value, flags, type, data, size): a subkey's value in one call (Dragon Dance, Contra,
+// Aleste and Initial D ask it; missing, it answered "not found" for values the game had just written)
+static uint64_t RegGet(uint64_t k, const std::string& sub, const std::string& name, uint64_t type, uint64_t data, uint64_t size) {
+    if (sub.empty()) return RegQuery(k, name, type, data, size);
+    uint32_t h = 0;
+    uint64_t r = RegOpen(k, sub, (uint64_t)(uint32_t)(uintptr_t)&h, false);
+    if (r != ERROR_SUCCESS) return r;
+    r = RegQuery(h, name, type, data, size);
+    B_RegCloseKey(h);
+    return r;
+}
+static uint64_t B_RegGetValueA(uint64_t k, uint64_t sub, uint64_t name, uint64_t, uint64_t type, uint64_t data, uint64_t size) {
+    return RegGet(k, RegA(sub), RegA(name), type, data, size);
+}
+static uint64_t B_RegGetValueW(uint64_t k, uint64_t sub, uint64_t name, uint64_t, uint64_t type, uint64_t data, uint64_t size) {
+    return RegGet(k, RegW(sub), RegW(name), type, data, size);
+}
+
 // --- file mappings for 32-bit programs: views must be below 2 GB. Memory-only ones (no file: shared memory between
 // the game's parts, NESiCA's "TaitoTypeX" block) are blocks of the low heap, one per name; a file's view is a low copy.
 struct Map32 { uint8_t* mem = nullptr; uint64_t size = 0; HANDLE file = nullptr; std::string name; };
@@ -1340,10 +1908,21 @@ static uint64_t B_DuplicateHandle(uint64_t sp, uint64_t sh, uint64_t tp, uint64_
 // --- resources of 32-bit images: the loader mapped them itself, so Windows does not know them. A resource is found in
 // the image's resource tree (type, then name, then the first language); the handle is its data entry's address.
 uint32_t MainImageBase32();
+// is there a mapped image (MZ) at this 32-bit address? (games hand over handles of system DLLs they loaded, which are
+// not images here: read without checking, that crashed the loader in Senjin Aleste)
+static bool IsImage32(uint32_t base) {
+    if (!base) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((const void*)(uintptr_t)base, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !mbi.Protect)
+        return false;
+    const uint8_t* b = (const uint8_t*)(uintptr_t)base;
+    return b[0] == 'M' && b[1] == 'Z';
+}
 static const uint8_t* ResImage(uint64_t mod) {
     uint32_t base = (uint32_t)mod ? (uint32_t)mod : MainImageBase32();
     const uint8_t* b = (const uint8_t*)(uintptr_t)base;
-    if (!base || b[0] != 'M' || b[1] != 'Z') return nullptr;
+    if (!IsImage32(base)) return nullptr;
     return b;
 }
 static const IMAGE_RESOURCE_DIRECTORY* ResRoot(const uint8_t* b, uint32_t& size) {
@@ -1457,8 +2036,8 @@ static uint64_t B_GlobalMemoryStatus(uint64_t out) {   // MEMORYSTATUS, 32-bit: 
     m[3] = cap(x.ullAvailPhys);
     m[4] = cap(x.ullTotalPageFile);
     m[5] = cap(x.ullAvailPageFile);
-    m[6] = 0x7FFE0000;   // a 32-bit program's 2 GB
-    m[7] = 0x60000000;
+    m[6] = g_laa32 ? 0xFFFE0000u : 0x7FFE0000u;   // a 32-bit program's 2 GB (4 GB if large address aware)
+    m[7] = g_laa32 ? 0xD0000000u : 0x60000000u;
     return 0;
 }
 static uint64_t B_GetSystemInfo(uint64_t out) {   // SYSTEM_INFO, 32-bit: 36 bytes
@@ -1469,7 +2048,7 @@ static uint64_t B_GetSystemInfo(uint64_t out) {   // SYSTEM_INFO, 32-bit: 36 byt
     *(uint16_t*)(o + 2) = 0;
     *(uint32_t*)(o + 4) = si.dwPageSize;
     *(uint32_t*)(o + 8) = 0x10000;
-    *(uint32_t*)(o + 12) = 0x7FFEFFFF;
+    *(uint32_t*)(o + 12) = g_laa32 ? 0xFFFEFFFFu : 0x7FFEFFFFu;
     *(uint32_t*)(o + 16) = (uint32_t)si.dwActiveProcessorMask;
     *(uint32_t*)(o + 20) = si.dwNumberOfProcessors;
     *(uint32_t*)(o + 24) = 586;         // PROCESSOR_INTEL_PENTIUM
@@ -1551,7 +2130,34 @@ static uint64_t B_InterlockedCompareExchange(uint64_t t, uint64_t v, uint64_t c)
 static uint64_t B_InterlockedIncrement(uint64_t t) { return (uint32_t)InterlockedIncrement((volatile LONG*)(uintptr_t)(uint32_t)t); }
 static uint64_t B_InterlockedDecrement(uint64_t t) { return (uint32_t)InterlockedDecrement((volatile LONG*)(uintptr_t)(uint32_t)t); }
 static uint64_t B_InterlockedExchangeAdd(uint64_t t, uint64_t v) { return (uint32_t)InterlockedExchangeAdd((volatile LONG*)(uintptr_t)(uint32_t)t, (LONG)v); }
+// the service manager: an app on the console may not install or start drivers. Each call says ERROR_ACCESS_DENIED,
+// which games expect from a user without rights (Batman tries to install PortTalk.sys and asked again forever when the
+// answer was any other error)
+static uint64_t B_ScmDenied() {
+    static int told = 0;
+    if (told++ < 3) Log("32-bit service manager call: access denied (no drivers on the console)");
+    SetLastError(ERROR_ACCESS_DENIED);
+    return 0;
+}
+static uint64_t B_ScmDenied1(uint64_t) { return B_ScmDenied(); }
+static uint64_t B_ScmDenied2(uint64_t, uint64_t) { return B_ScmDenied(); }
+static uint64_t B_ScmDenied3(uint64_t, uint64_t, uint64_t) { return B_ScmDenied(); }
+static uint64_t B_ScmDenied13(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                              uint64_t, uint64_t, uint64_t, uint64_t) { return B_ScmDenied(); }
+static uint64_t B_ScmClose(uint64_t) { return TRUE; }
 static const Known kKnown[] = {
+    {"advapi32.dll", "OpenSCManagerA", 3, false, (void*)B_ScmDenied3},
+    {"advapi32.dll", "OpenSCManagerW", 3, false, (void*)B_ScmDenied3},
+    {"advapi32.dll", "OpenServiceA", 3, false, (void*)B_ScmDenied3},
+    {"advapi32.dll", "OpenServiceW", 3, false, (void*)B_ScmDenied3},
+    {"advapi32.dll", "StartServiceA", 3, false, (void*)B_ScmDenied3},
+    {"advapi32.dll", "StartServiceW", 3, false, (void*)B_ScmDenied3},
+    {"advapi32.dll", "ControlService", 3, false, (void*)B_ScmDenied3},
+    {"advapi32.dll", "QueryServiceStatus", 2, false, (void*)B_ScmDenied2},
+    {"advapi32.dll", "DeleteService", 1, false, (void*)B_ScmDenied1},
+    {"advapi32.dll", "CreateServiceA", 13, false, (void*)B_ScmDenied13},
+    {"advapi32.dll", "CreateServiceW", 13, false, (void*)B_ScmDenied13},
+    {"advapi32.dll", "CloseServiceHandle", 1, false, (void*)B_ScmClose},
     {"kernel32.dll", "GetTickCount", 0, false, nullptr},
     {"kernel32.dll", "GetCurrentProcessId", 0, false, nullptr},
     {"kernel32.dll", "GetCurrentThreadId", 0, false, nullptr},
@@ -1578,7 +2184,48 @@ static const Known kKnown[] = {
     {"kernel32.dll", "LocalAlloc", 2, false, (void*)B_LocalAlloc},
     {"kernel32.dll", "GlobalAlloc", 2, false, (void*)B_LocalAlloc},
     {"kernel32.dll", "LocalFree", 1, false, (void*)B_LocalFree},
+    {"kernel32.dll", "FormatMessageA", 7, false, (void*)B_FormatMessageA},
+    {"kernel32.dll", "FormatMessageW", 7, false, (void*)B_FormatMessageW},
     {"kernel32.dll", "GlobalFree", 1, false, (void*)B_LocalFree},
+    {"kernel32.dll", "LocalReAlloc", 3, false, (void*)B_LocalReAlloc},
+    {"kernel32.dll", "GlobalReAlloc", 3, false, (void*)B_LocalReAlloc},
+    {"kernel32.dll", "LocalSize", 1, false, (void*)B_LocalSize},
+    {"kernel32.dll", "GlobalSize", 1, false, (void*)B_LocalSize},
+    {"kernel32.dll", "LocalLock", 1, false, (void*)B_LocalLock},
+    {"kernel32.dll", "GlobalLock", 1, false, (void*)B_LocalLock},
+    {"kernel32.dll", "LocalHandle", 1, false, (void*)B_LocalLock},
+    {"kernel32.dll", "GlobalHandle", 1, false, (void*)B_LocalLock},
+    {"kernel32.dll", "LocalUnlock", 1, false, (void*)B_LocalUnlock},
+    {"kernel32.dll", "GlobalUnlock", 1, false, (void*)B_LocalUnlock},
+    {"kernel32.dll", "LocalFlags", 1, false, (void*)B_LocalFlags},
+    {"kernel32.dll", "CreateActCtxA", 1, false, (void*)B_CreateActCtx},
+    {"kernel32.dll", "CreateActCtxW", 1, false, (void*)B_CreateActCtx},
+    {"kernel32.dll", "ActivateActCtx", 2, false, (void*)B_ActivateActCtx},
+    {"kernel32.dll", "DeactivateActCtx", 2, false, (void*)B_DeactivateActCtx},
+    {"kernel32.dll", "ReleaseActCtx", 1, false, (void*)B_ReleaseActCtx},
+    {"kernel32.dll", "AddRefActCtx", 1, false, (void*)B_ReleaseActCtx},
+    {"kernel32.dll", "GetCurrentActCtx", 1, false, (void*)B_GetCurrentActCtx},
+    {"kernel32.dll", "FindActCtxSectionStringA", 5, false, (void*)B_FindActCtxSection},
+    {"kernel32.dll", "FindActCtxSectionStringW", 5, false, (void*)B_FindActCtxSection},
+    {"kernel32.dll", "FindActCtxSectionGuid", 5, false, (void*)B_FindActCtxSection},
+    {"kernel32.dll", "QueryActCtxW", 7, false, (void*)B_QueryActCtxW},
+    {"user32.dll", "GetSysColor", 1, false, (void*)B_GetSysColor},
+    {"user32.dll", "GetSysColorBrush", 1, false, (void*)B_GetSysColorBrush},
+    {"user32.dll", "GetWindowDC", 1, false, (void*)B_GetWindowDC},
+    {"user32.dll", "RegisterClipboardFormatW", 1, false, (void*)B_RegisterClipboardFormat},
+    {"user32.dll", "RegisterClipboardFormatA", 1, false, (void*)B_RegisterClipboardFormat},
+    {"kernel32.dll", "GetProcessAffinityMask", 3, false, (void*)B_GetProcessAffinityMask},
+    {"kernel32.dll", "GetProcessWorkingSetSize", 3, false, (void*)B_GetProcessWorkingSetSize},
+    {"kernel32.dll", "SetProcessWorkingSetSize", 3, false, (void*)B_SetProcessWorkingSetSize},
+    {"kernel32.dll", "VirtualQuery", 3, false, (void*)B_VirtualQuery},
+    {"kernel32.dll", "VirtualQueryEx", 4, false, (void*)B_VirtualQueryEx},
+    {"gdi32.dll", "EnumFontFamiliesW", 4, false, (void*)B_EnumFonts4},
+    {"gdi32.dll", "EnumFontFamiliesA", 4, false, (void*)B_EnumFonts4},
+    {"gdi32.dll", "EnumFontsW", 4, false, (void*)B_EnumFonts4},
+    {"gdi32.dll", "EnumFontsA", 4, false, (void*)B_EnumFonts4},
+    {"gdi32.dll", "EnumFontFamiliesExW", 5, false, (void*)B_EnumFonts5},
+    {"gdi32.dll", "EnumFontFamiliesExA", 5, false, (void*)B_EnumFonts5},
+    {"kernel32.dll", "GlobalFlags", 1, false, (void*)B_LocalFlags},
     {"kernel32.dll", "VirtualAlloc", 4, false, (void*)B_VirtualAlloc},
     {"kernel32.dll", "GetCommandLineA", 0, false, (void*)B_GetCommandLineA},
     {"kernel32.dll", "GetCommandLineW", 0, false, (void*)B_GetCommandLineW},
@@ -1635,6 +2282,13 @@ static const Known kKnown[] = {
     {"setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", 7, false, (void*)B_SetupDiFalse7},
     {"setupapi.dll", "SetupDiGetDeviceInfoListDetailA", 2, false, (void*)B_SetupDiFalse2},
     {"setupapi.dll", "SetupDiOpenDevRegKey", 6, false, (void*)B_SetupDiOpenDevRegKey},
+    {"setupapi.dll", "SetupDiGetClassDevsW", 4, false, (void*)B_SetupDiGetClassDevsW},
+    {"setupapi.dll", "SetupDiGetClassDevsExW", 7, false, (void*)B_SetupDiGetClassDevsExW},
+    {"hid.dll", "HidD_GetHidGuid", 1, false, (void*)B_HidD_GetHidGuid},
+    {"hid.dll", "HidD_FreePreparsedData", 1, false, (void*)B_HidFalse1},
+    {"hid.dll", "HidD_GetAttributes", 2, false, (void*)B_HidFalse2},
+    {"hid.dll", "HidD_GetPreparsedData", 2, false, (void*)B_HidFalse2},
+    {"hid.dll", "HidP_GetCaps", 2, false, (void*)B_HidP_GetCaps},
     {"setupapi.dll", "CM_Get_Device_ID_ExA", 5, false, (void*)B_CM_Get_Device_ID_ExA},
     {"ddraw.dll", "DirectDrawCreateEx", 4, false, (void*)B_DirectDrawCreateEx32},
     {"kernel32.dll", "FindFirstFileA", 2, false, (void*)B_FindFirstFileA32},
@@ -1658,6 +2312,21 @@ static const Known kKnown[] = {
 
     {"psapi.dll", "GetModuleInformation", 4, false, (void*)B_GetModuleInformation},
     {"kernel32.dll", "K32GetModuleInformation", 4, false, (void*)B_GetModuleInformation},
+    {"psapi.dll", "EnumProcessModules", 4, false, (void*)B_EnumProcessModules},
+    {"kernel32.dll", "SetFilePointerEx", 5, false, (void*)B_SetFilePointerEx},
+    {"kernel32.dll", "SetFileValidData", 3, false, (void*)B_SetFileValidData},
+    {"bcrypt.dll", "BCryptOpenAlgorithmProvider", 4, false, (void*)B_BCryptOpenAlgorithmProvider},
+    {"bcrypt.dll", "BCryptCloseAlgorithmProvider", 2, false, (void*)B_BCryptCloseAlgorithmProvider},
+    {"bcrypt.dll", "BCryptSetProperty", 5, false, (void*)B_BCryptSetProperty},
+    {"bcrypt.dll", "BCryptGetProperty", 6, false, (void*)B_BCryptGetProperty},
+    {"bcrypt.dll", "BCryptGenerateSymmetricKey", 7, false, (void*)B_BCryptGenerateSymmetricKey},
+    {"bcrypt.dll", "BCryptEncrypt", 10, false, (void*)B_BCryptEncrypt},
+    {"bcrypt.dll", "BCryptDecrypt", 10, false, (void*)B_BCryptDecrypt},
+    {"bcrypt.dll", "BCryptDestroyKey", 1, false, (void*)B_BCryptDestroyKey},
+    {"bcrypt.dll", "BCryptGenRandom", 4, false, (void*)B_BCryptGenRandom},
+    {"kernel32.dll", "K32EnumProcessModules", 4, false, (void*)B_EnumProcessModules},
+    {"psapi.dll", "EnumProcessModulesEx", 5, false, (void*)B_EnumProcessModulesEx},
+    {"kernel32.dll", "K32EnumProcessModulesEx", 5, false, (void*)B_EnumProcessModulesEx},
     {"kernel32.dll", "GetModuleFileNameA", 3, false, (void*)B_GetModuleFileNameA},
     {"kernel32.dll", "GetModuleFileNameW", 3, false, (void*)B_GetModuleFileNameW},
     {"winmm.dll", "timeGetSystemTime", 2, false, (void*)B_timeGetSystemTime},
@@ -1729,12 +2398,26 @@ static const Known kKnown[] = {
     {"advapi32.dll", "RegCreateKeyA", 3, false, (void*)B_RegCreateKeyA},
     {"advapi32.dll", "RegCloseKey", 1, false, (void*)B_RegCloseKey},
     {"advapi32.dll", "RegQueryValueExA", 6, false, (void*)B_RegQueryValueExA},
+    {"advapi32.dll", "RegGetValueA", 7, false, (void*)B_RegGetValueA},
+    {"advapi32.dll", "RegGetValueW", 7, false, (void*)B_RegGetValueW},
     {"advapi32.dll", "RegQueryValueExW", 6, false, (void*)B_RegQueryValueExW},
     {"advapi32.dll", "RegSetValueExA", 6, false, (void*)B_RegSetValueExA},
     {"advapi32.dll", "RegSetValueExW", 6, false, (void*)B_RegSetValueExW},
     {"advapi32.dll", "RegDeleteValueA", 2, false, (void*)B_RegDeleteValueA},
     {"advapi32.dll", "RegFlushKey", 1, false, (void*)B_RegFlushKey},
     {"kernel32.dll", "CreateFileA", 7, false, (void*)B_CreateFileA},
+    {"kernel32.dll", "ReadFile", 5, false, (void*)B_ReadFile32},
+    {"kernel32.dll", "WriteFile", 5, false, (void*)B_WriteFile32},
+    {"advapi32.dll", "SystemFunction036", 2, false, (void*)B_RtlGenRandom32},
+    {"kernel32.dll", "CreateDirectoryA", 2, false, (void*)B_CreateDirectoryA32},
+    {"kernel32.dll", "CreateDirectoryW", 2, false, (void*)B_CreateDirectoryW32},
+    {"api-ms-win-security-systemfunctions-l1-1-0.dll", "SystemFunction036", 2, false, (void*)B_RtlGenRandom32},
+    {"cryptbase.dll", "SystemFunction036", 2, false, (void*)B_RtlGenRandom32},
+    {"kernel32.dll", "GetOverlappedResult", 4, false, (void*)B_GetOverlappedResult32},
+    {"kernel32.dll", "GetOverlappedResultEx", 5, false, (void*)B_GetOverlappedResultEx32},
+    {"kernel32.dll", "DeviceIoControl", 8, false, (void*)B_DeviceIoControl32},
+    {"kernel32.dll", "LockFileEx", 6, false, (void*)B_LockFileEx32},
+    {"kernel32.dll", "UnlockFileEx", 5, false, (void*)B_UnlockFileEx32},
     {"kernel32.dll", "CreateFileW", 7, false, (void*)B_CreateFileW},
     {"version.dll", "GetFileVersionInfoSizeA", 2, false, (void*)B_GetFileVersionInfoSizeA},
     {"version.dll", "GetFileVersionInfoA", 4, false, (void*)B_GetFileVersionInfoA},
@@ -1790,15 +2473,116 @@ static std::string RealDll32(const std::string& dll) {
     if (!dll.compare(0, 16, "api-ms-win-core-") || dll == "kernelbase.dll") return "kernel32.dll";
     return dll;
 }
+// what a missing Windows function answers: "not there" in its family's own words, as 0 is success for many of them
+// (registry: no more keys / not found; sound devices: no driver, and none of them; others 0)
+static uint64_t MissingRet32(const std::string& dllIn, const std::string& fn) {
+    std::string dll = RealDll32(dllIn);
+    if (dll == "advapi32.dll" && !fn.compare(0, 3, "Reg")) return fn.find("Enum") != std::string::npos ? ERROR_NO_MORE_ITEMS : ERROR_FILE_NOT_FOUND;
+    if (dll == "winmm.dll" || dll == "msacm32.dll") {
+        if (fn.find("GetNumDevs") != std::string::npos || fn == "acmGetVersion") return 0;
+        if (!fn.compare(0, 4, "wave") || !fn.compare(0, 4, "midi") || !fn.compare(0, 5, "mixer") || !fn.compare(0, 3, "aux") ||
+            !fn.compare(0, 3, "acm"))
+            return 6;   // MMSYSERR_NODRIVER
+    }
+    return 0;
+}
 void* FindD3D9Bridge32(const char* dll, const char* func, int& args);   // d3d9_bridge32.cpp
+void* FindD3D11Bridge32(const char* dll, const char* func, int& args);   // d3d11_bridge32.cpp
 void* FindWinsock32(const char* dll, const char* func, int& args);     // winsock32.cpp
 void* FindAcio32(const char* dll, const char* func, int& args);
 void* FindGdi32(const char* dll, const char* func, int& args);         // gdi32.cpp        // acio32.cpp
 void* FindGvAudio32(const char* dll, const char* func, int& args);
 void* FindGvIo32(const char* dll, const char* func, int& args);        // arcade_io.cpp     // gvaudio.cpp: our DirectSound's sound out
+// XInput for 32-bit programs: the app's own XInput (xinputuap.dll, the same functions; its structures have no
+// pointers, so a 32-bit program's are read as they are). By name or by number (xinput1_3/1_4 are often imported by
+// number: 2 GetState, 3 SetState, 4 GetCapabilities, 5 Enable, 7 GetBatteryInformation, 8 GetKeystroke, 100
+// GetState with the guide button)
+static void* FindXInput32(const std::string& dll, const std::string& fnIn, int& args) {
+    if (dll.compare(0, 8, "xinput1_") && dll != "xinput9_1_0.dll") return nullptr;
+    std::string fn = fnIn;
+    static const struct { const char* ord; const char* name; int args; } kOrd[] = {
+        {"#2", "XInputGetState", 2}, {"#3", "XInputSetState", 2}, {"#4", "XInputGetCapabilities", 3},
+        {"#5", "XInputEnable", 1}, {"#7", "XInputGetBatteryInformation", 3}, {"#8", "XInputGetKeystroke", 3},
+        {"#100", "XInputGetState", 2},
+        {"XInputGetState", "XInputGetState", 2}, {"XInputSetState", "XInputSetState", 2},
+        {"XInputGetCapabilities", "XInputGetCapabilities", 3}, {"XInputEnable", "XInputEnable", 1},
+        {"XInputGetBatteryInformation", "XInputGetBatteryInformation", 3},
+        {"XInputGetKeystroke", "XInputGetKeystroke", 3},
+        {"XInputGetDSoundAudioDeviceGuids", nullptr, 3}, {"XInputGetAudioDeviceIds", nullptr, 5}};
+    for (const auto& k : kOrd) {
+        if (fn != k.ord) continue;
+        args = k.args;
+        if (!k.name) return nullptr;
+        HMODULE m = GetModuleHandleA("xinputuap.dll");
+        if (!m) m = LoadPackagedLibrary(L"xinputuap.dll", 0);
+#if !(defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP)
+        if (!m) m = LoadLibraryA("xinput1_4.dll");   // (the PC test build)
+#endif
+        return m ? (void*)GetProcAddress(m, k.name) : nullptr;
+    }
+    return nullptr;
+}
+// functions a console has no use for, answered with the right argument count (a "missing" one leaves its arguments
+// on the stack: Senjin Aleste's crash reporter set-up, dbghelp!SymSetOptions, then returned to address -1)
+static uint64_t S_Ret0() { return 0; }
+static uint64_t S_Ret1() { return 1; }
+static uint64_t S_RetA0(uint64_t a) { return a; }
+struct Stub32 {
+    const char* dll;
+    const char* name;
+    int args;
+    uint64_t (*fn)();
+};
+static const Stub32 kStubs32[] = {
+    {"dbghelp.dll", "SymSetOptions", 1, (uint64_t(*)())S_RetA0},
+    {"dbghelp.dll", "SymGetOptions", 0, S_Ret0},
+    {"dbghelp.dll", "SymInitialize", 3, S_Ret1},
+    {"dbghelp.dll", "SymInitializeW", 3, S_Ret1},
+    {"dbghelp.dll", "SymCleanup", 1, S_Ret1},
+    {"dbghelp.dll", "SymGetModuleInfo", 3, S_Ret0},
+    {"dbghelp.dll", "SymGetModuleInfo64", 4, S_Ret0},
+    {"dbghelp.dll", "SymGetModuleInfoW64", 4, S_Ret0},
+    {"dbghelp.dll", "SymGetLineFromAddr", 4, S_Ret0},
+    {"dbghelp.dll", "SymGetLineFromAddr64", 5, S_Ret0},
+    {"dbghelp.dll", "SymGetSymFromAddr", 4, S_Ret0},
+    {"dbghelp.dll", "SymGetSymFromAddr64", 5, S_Ret0},
+    {"dbghelp.dll", "SymFromAddr", 5, S_Ret0},
+    {"dbghelp.dll", "SymFunctionTableAccess", 2, S_Ret0},
+    {"dbghelp.dll", "SymFunctionTableAccess64", 3, S_Ret0},
+    {"dbghelp.dll", "SymGetModuleBase", 2, S_Ret0},
+    {"dbghelp.dll", "SymGetModuleBase64", 3, S_Ret0},
+    {"dbghelp.dll", "SymLoadModule", 6, S_Ret0},
+    {"dbghelp.dll", "StackWalk", 9, S_Ret0},
+    {"dbghelp.dll", "MiniDumpWriteDump", 7, S_Ret0},
+    {"dbghelp.dll", "UnDecorateSymbolName", 4, S_Ret0},
+    {"advapi32.dll", "OpenEventLogA", 2, S_Ret0},
+    {"advapi32.dll", "OpenEventLogW", 2, S_Ret0},
+    {"advapi32.dll", "ReadEventLogA", 7, S_Ret0},
+    {"advapi32.dll", "ReadEventLogW", 7, S_Ret0},
+    {"advapi32.dll", "CloseEventLog", 1, S_Ret1},
+    {"shell32.dll", "DragAcceptFiles", 2, S_Ret0},
+    {"shell32.dll", "SHGetSpecialFolderPathW", 4, S_Ret0},
+    {"shell32.dll", "SHGetSpecialFolderPathA", 4, S_Ret0},
+    {"winmm.dll", "PlaySoundA", 3, S_Ret1},
+    {"winmm.dll", "PlaySoundW", 3, S_Ret1},
+    {"netapi32.dll", "Netbios", 1, S_Ret0},
+};
 static void* ResolveFor32(const std::string& dllIn, const std::string& fn, int& args, bool& cdecl_) {
     std::string dll = RealDll32(dllIn);
+    for (const Stub32& st : kStubs32)
+        if (dll == st.dll && fn == st.name) {
+            args = st.args, cdecl_ = false;
+            return (void*)st.fn;
+        }
+    if (void* x = FindXInput32(dll, fn, args)) {
+        cdecl_ = false;
+        return x;
+    }
     if (void* d = FindD3D9Bridge32(dll.c_str(), fn.c_str(), args)) {   // Direct3D 9 through the bridge (DXVK)
+        cdecl_ = false;
+        return d;
+    }
+    if (void* d = FindD3D11Bridge32(dll.c_str(), fn.c_str(), args)) {   // Direct3D 11 + DXGI through the bridge
         cdecl_ = false;
         return d;
     }
@@ -1846,6 +2630,31 @@ static void* ResolveFor32(const std::string& dllIn, const std::string& fn, int& 
 // --- run-time lookups by 32-bit code: modules get handles below 4 GB (one per DLL name, nothing mapped there), and
 // GetProcAddress makes a bridge entry and thunk for the function, as for an import
 static std::vector<std::string> g_mods32;
+// a bridged call; a closed or made-up handle (STATUS_INVALID_HANDLE, which an app's strict handle checks raise as an
+// exception) comes back as the error a PC gives, ERROR_INVALID_HANDLE (Senjin Aleste's loading threads read a file
+// another thread had closed)
+std::wstring NetFsClosedInfo(void* h);
+static void BadHandleLog(const char* name, uint64_t h) {
+    static std::atomic<int> n{0};
+    if (n++ >= 40) return;
+    std::wstring was = NetFsClosedInfo((void*)(uintptr_t)h);
+    Log("32-bit %s [thread %lu]: handle %08llx is not open (answered ERROR_INVALID_HANDLE)%s%ls", name, GetCurrentThreadId(), h,
+        was.empty() ? "" : "; it was NAS file ", was.c_str());
+}
+static uint64_t CallBridged16(void* target, const uint64_t* a, const char* name) {
+    // (16 arguments: CreateFontA has 14, and a function given fewer than it takes reads leftover stack)
+    typedef uint64_t (*f16)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                            uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    __try {
+        return ((f16)target)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13],
+                             a[14], a[15]);
+    } __except (GetExceptionCode() == 0xC0000008 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        static volatile LONG told = 0;
+        if (InterlockedIncrement(&told) <= 10) BadHandleLog(name, a[0]);
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+}
 static uint32_t MakeThunk32(uint32_t index);
 static void* ResolveFor32(const std::string& dll, const std::string& fn, int& args, bool& cdecl_);
 static std::string Lower(std::string s);
@@ -1922,6 +2731,53 @@ static uint64_t Spy_CreateEffect(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     Log("D3DXCreateEffectFromFileA(%s, flags 0x%x) = 0x%08x %s", (uint32_t)a1 ? (const char*)(uintptr_t)(uint32_t)a1 : "?", (uint32_t)a4, hr, err.c_str());
     return hr;
 }
+// a game's calls into its sound engine's setup (FMOD Ex), with their results: games ignore a failed init, and the
+// first sign is a fault much later. The first 4 calls of each are logged
+struct Watched32 {
+    const char* dll;
+    const char* fn;
+    int args;
+    uint32_t real;
+    int told;
+};
+static Watched32 g_watch32[] = {
+    {"fmodex.dll", "FMOD_System_Create", 1, 0, 0},
+    {"fmodex.dll", "?getVersion@System@FMOD@@QAG?AW4FMOD_RESULT@@PAI@Z", 2, 0, 0},
+    {"fmodex.dll", "?getDriverCaps@System@FMOD@@QAG?AW4FMOD_RESULT@@HPAIPAH1PAW4FMOD_SPEAKERMODE@@@Z", 6, 0, 0},
+    {"fmodex.dll", "?setSpeakerMode@System@FMOD@@QAG?AW4FMOD_RESULT@@W4FMOD_SPEAKERMODE@@@Z", 2, 0, 0},
+    {"fmodex.dll", "?setDSPBufferSize@System@FMOD@@QAG?AW4FMOD_RESULT@@IH@Z", 3, 0, 0},
+    {"fmodex.dll", "?setSoftwareChannels@System@FMOD@@QAG?AW4FMOD_RESULT@@H@Z", 2, 0, 0},
+    {"fmodex.dll", "?init@System@FMOD@@QAG?AW4FMOD_RESULT@@HIPAX@Z", 4, 0, 0},
+    {"fmodex.dll", "?createChannelGroup@System@FMOD@@QAG?AW4FMOD_RESULT@@PBDPAPAVChannelGroup@2@@Z", 3, 0, 0},
+    {"fmodex.dll", "?getOutputHandle@System@FMOD@@QAG?AW4FMOD_RESULT@@PAPAX@Z", 2, 0, 0},
+};
+template <int K>
+static uint64_t SpyWatched32(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
+    Watched32& w = g_watch32[K];
+    uint32_t args[8] = {(uint32_t)a0, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3, (uint32_t)a4, (uint32_t)a5, (uint32_t)a6, (uint32_t)a7};
+    uint32_t r = Call32(w.real, args, w.args);
+    if (w.told++ < 4) {
+        std::string after;   // what the pointer arguments hold now (the answers)
+        for (int k = 0; k < w.args; k++) {
+            char b[40];
+            uint32_t v = args[k];
+            MEMORY_BASIC_INFORMATION mi;
+            if (v >= 0x10000 && v < 0x80000000u && VirtualQuery((void*)(uintptr_t)v, &mi, sizeof mi) && mi.State == MEM_COMMIT &&
+                !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                sprintf_s(b, " [%d]=%08x", k, *(uint32_t*)(uintptr_t)v);
+            else sprintf_s(b, " %d:%08x", k, v);
+            after += b;
+        }
+        const char* at = strchr(w.fn, '@') ? w.fn + 1 : w.fn;
+        Log("sound engine: %.*s ->%s, result %u%s", (int)(strchr(at, '@') ? strchr(at, '@') - at : strlen(at)), at, after.c_str(), r,
+            r ? " (FAILED)" : "");
+    }
+    return r;
+}
+static void* const kSpyWatched32[] = {(void*)SpyWatched32<0>, (void*)SpyWatched32<1>, (void*)SpyWatched32<2>,
+                                      (void*)SpyWatched32<3>, (void*)SpyWatched32<4>, (void*)SpyWatched32<5>,
+                                      (void*)SpyWatched32<6>, (void*)SpyWatched32<7>, (void*)SpyWatched32<8>};
+static_assert(sizeof(kSpyWatched32) / sizeof(void*) == sizeof(g_watch32) / sizeof(Watched32), "one spy per watched call");
 static std::map<std::string, std::vector<std::string>> g_deps32;   // a 32-bit image's own DLLs it imports from
 static void StartDlls32();
 static Mod32* FindDll32(uint64_t base);
@@ -1938,6 +2794,13 @@ static uint64_t B_LoadLibraryA(uint64_t name) {
         Log("32-bit program loads %s: 32-bit DLL at 0x%08x", dll.c_str(), BaseOf32(m));
         return BaseOf32(m);
     }
+    // drivers of cabinet hardware the console cannot have: not installed (Batman then goes without FTDI I/O; a
+    // handle with no functions in it made it call through null pointers)
+    if (!_stricmp(dll.c_str(), "ftd2xx.dll")) {
+        Log("32-bit program loads %s: not on this console", dll.c_str());
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
     Log("32-bit program loads %s", dll.c_str());
     return ModHandle32(dll);
 }
@@ -1951,7 +2814,7 @@ static uint64_t B_LoadLibraryExW(uint64_t name, uint64_t, uint64_t) { return B_L
 static uint64_t B_FreeLibrary(uint64_t) { return TRUE; }
 // code a program puts in memory itself (dxwrapper's MemoryModule loads its own D3DX9 from a resource): when the memory
 // is made runnable, its FS thread block accesses move to GS as at load (FsToGs); not for our own mapped images
-static int FsToGs(uint8_t* code, size_t size);
+static int FsToGs(uint8_t* code, size_t size, const uint8_t* relocated = nullptr);
 static bool InMappedImage32(uint64_t at);
 static BOOL Protect(void* at, SIZE_T size, DWORD prot, DWORD* was) {
 #if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
@@ -1963,8 +2826,34 @@ static BOOL Protect(void* at, SIZE_T size, DWORD prot, DWORD* was) {
     return VirtualProtect(at, size, prot, was);
 #endif
 }
+// a packed image (LoadedImage32::packed) after it has unpacked itself: its FS thread block accesses move to GS, once.
+// Called when its unpacker changes its own pages' protection (the last thing UPX does before it jumps to the real
+// start) and, failing that, at the first FS access that faults in it
+static LoadedImage32* PackedImageAt32(uint64_t at);
+static bool FixPackedFs32(LoadedImage32& im, const char* why) {
+    if (!im.packed || im.packedFsDone) return false;
+    im.packedFsDone = true;
+    uint8_t* b = (uint8_t*)(uintptr_t)im.base;
+    auto* nt = (IMAGE_NT_HEADERS32*)(b + *(uint32_t*)(b + 0x3C));
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    int n = 0;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        uint32_t vs = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+        if (!vs || sec[i].VirtualAddress + (uint64_t)vs > im.size) continue;
+        uint8_t* at = b + sec[i].VirtualAddress;
+        DWORD was = 0, t = 0;
+        if (!Protect(at, vs, PAGE_EXECUTE_READWRITE, &was)) continue;
+        n += FsToGs(at, vs);
+        Protect(at, vs, was, &t);
+        FlushInstructionCache(GetCurrentProcess(), at, vs);
+    }
+    Log("32-bit packed image at %08x unpacked (%s): %d thread block accesses moved from FS to GS", im.base, why, n);
+    return true;
+}
 static uint64_t B_VirtualProtect(uint64_t at, uint64_t size, uint64_t prot, uint64_t old) {
     DWORD p = (DWORD)prot, was = 0;
+    if (LoadedImage32* im = PackedImageAt32(at)) FixPackedFs32(*im, "it changed its own protection");
     bool exec = (p & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
     if (exec && at && size && at < 0x100000000ull && !InMappedImage32(at)) {
         MEMORY_BASIC_INFORMATION mi;
@@ -2049,22 +2938,93 @@ static uint64_t B_GetModuleHandleA2(uint64_t name) {
     if (!name) return g_img32->base;
     return LoadedModule32(Base32((const char*)(uintptr_t)name));
 }
+// FMOD Ex picks its sound output by the Windows version: WASAPI (the system's device list) on Vista and later, which
+// a 32-bit program has none of here (CoCreateInstance: a list with no devices), so its start fails and the game uses
+// it unset (Batman: FMOD's "music" group on an empty mixer); DirectSound on XP, which our dsound.dll plays through
+// XAudio2. So FMOD alone is told Windows XP SP3 (5.1.2600)
+static uint64_t B_GetVersionExXp(uint64_t info, bool wide) {
+    uint8_t* v = (uint8_t*)(uintptr_t)(uint32_t)info;
+    if (!v) return FALSE;
+    uint32_t size = *(uint32_t*)v, ex = wide ? 284 : 156, plain = wide ? 276 : 148;
+    if (size != ex && size != plain) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memset(v + 4, 0, size - 4);
+    uint32_t* d = (uint32_t*)v;
+    d[1] = 5, d[2] = 1, d[3] = 2600, d[4] = VER_PLATFORM_WIN32_NT;
+    if (wide) wcscpy_s((wchar_t*)(v + 20), 128, L"Service Pack 3");
+    else strcpy_s((char*)(v + 20), 128, "Service Pack 3");
+    if (size == ex) {
+        uint8_t* e = v + plain;
+        *(uint16_t*)e = 3;            // wServicePackMajor
+        e[6] = VER_NT_WORKSTATION;    // wProductType (after minor, suite mask)
+    }
+    return TRUE;
+}
+static uint64_t B_GetVersionExAXp(uint64_t info) { return B_GetVersionExXp(info, false); }
+static uint64_t B_GetVersionExWXp(uint64_t info) { return B_GetVersionExXp(info, true); }
+static uint64_t B_GetVersionXp() { return 0x0A280105u; }   // build 2600, 5.1
+static void* XpFor32(const std::string& who, const std::string& dll, const std::string& fn, int& args) {
+    if (Lower(who).compare(0, 6, "fmodex") || RealDll32(dll) != "kernel32.dll") return nullptr;
+    if (fn == "GetVersionExA") return args = 1, (void*)B_GetVersionExAXp;
+    if (fn == "GetVersionExW") return args = 1, (void*)B_GetVersionExWXp;
+    if (fn == "GetVersion") return args = 0, (void*)B_GetVersionXp;
+    return nullptr;
+}
+static std::string ModNameAt32(uint32_t at);
+static uint32_t Caller32();
 static uint64_t B_GetProcAddress(uint64_t mod, uint64_t name) {
     if (Mod32* m = FindDll32(mod)) {   // a mapped 32-bit DLL: its own export
         uint32_t a = name > 0xFFFF ? ExportOf32(m, (const char*)(uintptr_t)name) : 0;
         if (!a) Log("32-bit program asks for %s!%s: none", NameOf32(m), name > 0xFFFF ? (const char*)(uintptr_t)name : "#");
         return a;
     }
-    if (name <= 0xFFFF || mod == g_img32->base) return 0;   // by ordinal / the program's own exports: not kept
+    auto nm = [&] { return name > 0xFFFF ? (const char*)(uintptr_t)name : "#"; };
+    if (mod == g_img32->base) {   // the program's own exports: not kept
+        Log("32-bit program asks for %s in the program itself: none", nm());
+        return 0;
+    }
     uint32_t i = (uint32_t)((mod - 0x7E000000u) / 0x10000u);
-    if (mod < 0x7E000000u || i >= g_mods32.size()) return 0;
-    std::string dll = g_mods32[i], fn = (const char*)(uintptr_t)name;
+    if (mod < 0x7E000000u || i >= g_mods32.size()) {
+        Log("32-bit program asks for %s in module %08x (not one we know): none", nm(), (uint32_t)mod);
+        return 0;
+    }
+    // by number ("#n", as an import by number is named: Winsock knows its numbers; packed DLLs look wsock32 up so)
+    std::string dll = g_mods32[i], fn = name <= 0xFFFF ? "#" + std::to_string((uint32_t)name) : (const char*)(uintptr_t)name;
     int args = 0;
     bool cdecl_ = false;
-    void* t = ResolveFor32(dll, fn, args, cdecl_);
-    if (!t) {
-        Log("32-bit program asks for %s!%s: none", dll.c_str(), fn.c_str());
+    // Direct3D 9Ex: not bridged (Direct3DCreate9Ex says "not available"), so not there at all: a game that looks for
+    // it first then makes a plain Direct3D 9 (Cars 2 gave up when 9Ex was there but failed)
+    if (RealDll32(dll) == "d3d9.dll" && fn == "Direct3DCreate9Ex") {
+        Log("32-bit program asks for d3d9.dll!Direct3DCreate9Ex: none (plain Direct3D 9 is there)");
         return 0;
+    }
+    std::string who = ModNameAt32(Caller32());   // the caller's module
+    void* t = XpFor32(who, dll, fn, args);
+    if (t) Log("32-bit %s asks for %s: told Windows XP (its sound then goes through DirectSound)", who.c_str(), fn.c_str());
+    else t = ResolveFor32(dll, fn, args, cdecl_);
+    if (!t) {
+        // a real Windows function of a core DLL that the console does not have: a do-nothing stand-in (returns 0, takes
+        // its arguments off the stack), as a missing import gets. Packed DLLs look up all their imports by name and
+        // give up at the first one that is not there (Batman's FMOD: RegEnumKeyA). Optional DLLs (uxtheme, dwmapi, ...)
+        // and names Windows never had (IsTNT) still get none, which is what programs that test for them expect.
+        static const char* const kCore[] = {"kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "winmm.dll",
+                                            "msacm32.dll", "ole32.dll", "oleaut32.dll", "shell32.dll", "wsock32.dll",
+                                            "ws2_32.dll", "comctl32.dll", "imm32.dll", "version.dll", "shlwapi.dll"};
+        bool core = false;
+        for (const char* k : kCore)
+            if (RealDll32(dll) == k) core = true;
+        const ArgRow* r = core ? FindArgs(RealDll32(dll), fn) : nullptr;
+        if (!r) {
+            Log("32-bit program asks for %s!%s: none", dll.c_str(), fn.c_str());
+            return 0;
+        }
+        Log("32-bit program asks for %s!%s: not on the console, a do-nothing stand-in", dll.c_str(), fn.c_str());
+        Bridged b{dll + "!" + fn, nullptr, r->bytes / 4, r->cdecl_ != 0};
+        b.missingRet = MissingRet32(dll, fn);
+        g_fn.push_back(b);
+        return MakeThunk32((uint32_t)(g_fn.size() - 1));
     }
     g_fn.push_back({dll + "!" + fn, t, args, cdecl_});
     return MakeThunk32((uint32_t)(g_fn.size() - 1));
@@ -2112,6 +3072,14 @@ static bool TebAreaReady() {
 static uint8_t* Teb32Of() { return (uint8_t*)(uintptr_t)(uint32_t)((uint32_t)(uintptr_t)NtCurrentTeb() + g_tebShift); }
 
 static State* St() { return (State*)(Teb32Of() + 0x800); }
+// a 32-bit value as a 64-bit argument. Sign-extended, as WoW64 does, for the values that are negative codes (-1 and the
+// pseudo handles near it, the registry's root keys 0x80000000..), and for everything when no address is above 2 GB;
+// kept as it is otherwise (memory of a large address aware program from 2 to 4 GB)
+static inline uint64_t Widen32(uint32_t v) {
+    if (!g_laa32 || v >= 0xFFFF0000u || (v >= 0x80000000u && v < 0x80000100u)) return (uint64_t)(int64_t)(int32_t)v;
+    return v;
+}
+static uint32_t Caller32() { return *(const uint32_t*)(uintptr_t)St()->esp32; }   // a bridged call's return address
 // a 64-bit thread that never ran 32-bit code has no such page (the crash logger asks first)
 bool InProgram32();
 static bool HasState32() {
@@ -2171,16 +3139,15 @@ static void Dispatch() {
     uint64_t r = 0;
     if (i < g_fn.size()) {
         Bridged& f = g_fn[i];
-        uint64_t a[12] = {};
+        uint64_t a[16] = {};
         // sign-extended, as WoW64 does: pseudo handles (-1 process, -2 thread, -3..-6 tokens), INVALID_HANDLE_VALUE and
         // negative numbers stay what they are; every address a 32-bit program gets is below 2 GB, so none turns negative
-        for (int k = 0; k < f.args && k < 12; k++) a[k] = (uint64_t)(int64_t)(int32_t)stack[1 + k];
+        for (int k = 0; k < f.args && k < 16; k++) a[k] = Widen32(stack[1 + k]);
         if (!f.target) {
-            if (!f.calls) Log("32-bit program calls missing %s (returns 0)", f.name.c_str());
+            if (!f.calls) Log("32-bit program calls missing %s (returns %llu)", f.name.c_str(), (unsigned long long)f.missingRet);
+            r = f.missingRet;
         } else {
-            typedef uint64_t (*f12)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                                    uint64_t, uint64_t, uint64_t, uint64_t);
-            r = ((f12)f.target)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+            r = CallBridged16(f.target, a, f.name.c_str());
         }
         f.calls++;
         St()->resumeEsp = St()->esp32 + 4 + (f.cdecl_ ? 0 : 4 * f.args);
@@ -2327,7 +3294,10 @@ static std::string Lower(std::string s) {
 // instruction that reads or writes the thread block through FS gets the GS prefix instead (0x64 -> 0x65, same
 // length). Matched: FS-prefixed instructions with an absolute address below 0x1000 (the thread block's fields), the
 // forms compilers emit (mov eax,fs:[x] / mov fs:[x],eax, and opcodes with a modrm of [disp32]).
-static int FsToGs(uint8_t* code, size_t size) {
+// relocated: one byte per code byte, 1 where the image's relocation table points (an address inside the image). A
+// real thread block access is never relocated; bytes that are (c7 05 64 a0 e9 00 ...: mov [0xe9a064], 0 in Senjin
+// Aleste) only look like one and are left alone.
+static int FsToGs(uint8_t* code, size_t size, const uint8_t* relocated) {
     static const uint8_t modrmOps[] = {0x8B, 0x89, 0x8A, 0x88, 0xFF, 0x8F, 0xC7, 0xC6, 0x83, 0x81, 0x80, 0x3B, 0x39,
                                        0x3A, 0x38, 0x03, 0x01, 0x2B, 0x29, 0x33, 0x31, 0x0B, 0x09, 0x23, 0x21, 0x85,
                                        0x84, 0x8D, 0x87, 0xF7};
@@ -2345,6 +3315,12 @@ static int FsToGs(uint8_t* code, size_t size) {
             memcpy(&disp, code + i + 3, 4);
         }
         if (disp >= 0x1000) continue;
+        if (relocated) {
+            size_t len = op >= 0xA0 && op <= 0xA3 ? 6 : 7;
+            bool hit = false;
+            for (size_t k = 0; k < len && !hit; k++) hit = relocated[i + k] != 0;
+            if (hit) continue;
+        }
         code[i] = 0x65;
         disp += g_tebShift;
         memcpy(code + i + (op >= 0xA0 && op <= 0xA3 ? 2 : 3), &disp, 4);
@@ -2354,6 +3330,62 @@ static int FsToGs(uint8_t* code, size_t size) {
 }
 
 static bool MapImage32(const std::vector<uint8_t>& file, LoadedImage32& out, const std::string& self, bool isDll);
+
+// --- functions built into a game's own code, sent to ours: a "jmp" to a bridge thunk at the function's start, for one
+// build only (its time stamp and size, and the function's first bytes as they are). A dongle library linked into the
+// program (Batman: Sentinel HASP HL) has no DLL to stand in for
+// Sentinel HASP: hasp_login(feature, vendor code, &handle), hasp_read(handle, file, offset, length, buffer),
+// hasp_logout(handle), __stdcall, 0 = HASP_STATUS_OK. The dongle is there; its memory reads as zeros
+static uint64_t B_HaspLogin(uint64_t feature, uint64_t, uint64_t handle) {
+    if ((uint32_t)handle) *(uint32_t*)(uintptr_t)(uint32_t)handle = 1;
+    static int told = 0;
+    if (told++ < 3) Log("dongle: hasp_login feature 0x%08x (stand-in: the dongle is there)", (uint32_t)feature);
+    return 0;
+}
+static uint64_t B_HaspRead(uint64_t, uint64_t file, uint64_t offset, uint64_t length, uint64_t buffer) {
+    if ((uint32_t)buffer && (uint32_t)length <= (1u << 20)) memset((void*)(uintptr_t)(uint32_t)buffer, 0, (uint32_t)length);
+    static int told = 0;
+    if (told++ < 3) Log("dongle: hasp_read file 0x%x, %u bytes at %u (stand-in: zeros)", (uint32_t)file, (uint32_t)length, (uint32_t)offset);
+    return 0;
+}
+static uint64_t B_HaspLogout(uint64_t) { return 0; }
+struct BuiltIn32 {
+    uint32_t stamp, imageSize, rva;
+    const char* firstHex;   // the function's first bytes in that build
+    int args;               // __stdcall
+    void* fn;
+    const char* name;
+};
+static const BuiltIn32 kBuiltIns32[] = {
+    // Batman (Raw Thrills, 2013) sdaemon.exe: HASP HL linked in. Its check at a race start (+0xb4dc0, called by
+    // +0x2b700) parks the game for good (jmp $) when no dongle answers
+    {0x54920000, 0xAAB000, 0x425A39, "56e9a205fbff", 3, (void*)B_HaspLogin, "hasp_login"},
+    {0x54920000, 0xAAB000, 0x403C6C, "578b7c241885", 5, (void*)B_HaspRead, "hasp_read"},
+    {0x54920000, 0xAAB000, 0x3D5C7C, "568b7424086a", 1, (void*)B_HaspLogout, "hasp_logout"},
+};
+static uint32_t MakeThunk32(uint32_t index);
+static void RedirectBuiltIns32(uint8_t* base, uint32_t stamp, uint32_t imageSize) {
+    for (const BuiltIn32& b : kBuiltIns32) {
+        if (b.stamp != stamp || b.imageSize != imageSize) continue;
+        uint8_t* at = base + b.rva;
+        size_t n = strlen(b.firstHex) / 2;
+        bool same = true;
+        for (size_t i = 0; i < n && same; i++) {
+            unsigned v = 0;
+            sscanf_s(b.firstHex + i * 2, "%2x", &v);
+            same = at[i] == (uint8_t)v;
+        }
+        if (!same) {
+            Log("32-bit program: %s at +0x%x is not as expected, left as it is", b.name, b.rva);
+            continue;
+        }
+        g_fn.push_back({std::string("program!") + b.name + " (built in, ours)", b.fn, b.args, false});
+        uint32_t thunk = MakeThunk32((uint32_t)(g_fn.size() - 1));
+        at[0] = 0xE9;   // jmp thunk (the caller's return address stays on the stack, as for an import)
+        *(int32_t*)(at + 1) = (int32_t)(thunk - (uint32_t)(uintptr_t)(at + 5));
+        Log("32-bit program: its built-in %s goes to ours", b.name);
+    }
+}
 // --- the program's own 32-bit DLLs (TeknoParrot games bring theirs: libavs, libacio, d3dx9_42, ...) -----------------
 struct Mod32 {
     std::string name;
@@ -2369,10 +3401,13 @@ void SetProgramFolder32(const std::wstring& folder) {
 static std::vector<uint8_t> ReadFile32(const std::wstring& path) {
     std::vector<uint8_t> v;
     if (NetFsReadAll(path, v)) return v;   // (a game played from the NAS)
+    // a NAS file with a local copy (the game wrote it, or one was put there): that copy (it was looked up but then
+    // the share's path was opened, which does not exist here)
+    const std::wstring local = NetFsLocal(path);
 #if defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP
-    HANDLE h = CreateFile2FromAppW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, nullptr);
+    HANDLE h = CreateFile2FromAppW(local.c_str(), GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, nullptr);
 #else
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE h = CreateFileW(local.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
 #endif
     if (h == INVALID_HANDLE_VALUE) return v;
     LARGE_INTEGER sz;
@@ -2386,23 +3421,84 @@ static std::vector<uint8_t> ReadFile32(const std::wstring& path) {
 }
 // our 32-bit DLLs (the package's x86 folder: d3d8to9, DirectInput/DirectSound stand-ins): looked at FIRST, so a
 // hook DLL an old loader kit left in a game's folder (dinput8.dll) does not replace them
-static std::wstring g_ours32;
+const std::wstring& ProgramPathW();
+static std::map<std::string, std::wstring> g_dllPath32;   // a DLL mapped from somewhere else than the game folder
 void SetOurFolder32(const std::wstring& folder) {
     g_ours32 = folder;
     if (!g_ours32.empty() && g_ours32.back() != L'\\') g_ours32 += L'\\';
 }
-static Mod32* LoadDll32(const std::string& dll) {
+// the Universal C Runtime's parts ("api-ms-win-crt-stdio-l1-1-0.dll" ...) are all ucrtbase.dll: ours (x86, as
+// Windows has it in SysWOW64) when the package has it, so programs built with Visual C++ 2015 and later get the real
+// 32-bit runtime (with vcruntime140.dll and msvcp140.dll beside it) instead of a few bridged functions
+static std::string CrtDll32(const std::string& dll) {
+    static int have = -1;
+    if (dll.compare(0, 15, "api-ms-win-crt-")) return dll;
+    if (have < 0) have = !g_ours32.empty() && GetFileAttributesW((g_ours32 + L"ucrtbase.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+    return have ? "ucrtbase.dll" : dll;
+}
+// the same DLL file under two names (Dragon Dance: dxwrapper as ddraw.dll and as dinput.dll, which refuses a second
+// load of itself): the second name gets the copy already mapped
+static std::map<std::string, std::string> g_dllAlias32;
+static std::map<uint64_t, std::string> g_dllHash32;
+static Mod32* LoadDll32(const std::string& dllIn);
+static Mod32* LoadDll32(const std::string& dllIn) {
+    const std::string dll = CrtDll32(dllIn);
     for (auto& m : g_dlls)
         if (m.name == dll) return &m;
+    if (auto al = g_dllAlias32.find(dll); al != g_dllAlias32.end())
+        for (auto& m : g_dlls)
+            if (m.name == al->second) return &m;
     std::wstring wname(dll.begin(), dll.end());
     std::vector<uint8_t> bytes;
     if (!g_ours32.empty()) bytes = ReadFile32(g_ours32 + wname);
-    if (bytes.empty() && !g_folder32.empty()) bytes = ReadFile32(g_folder32 + wname);
+    // graphics DLLs a PC setup drops beside the game (DXVK's d3d9.dll/d3d8.dll for TeknoParrot on a PC) are never
+    // mapped: the console's own path (bridge to our 64-bit DXVK) is the only one that draws here
+    static const char* const kNeverFromGame[] = {"d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d10core.dll",
+                                                 "d3d11.dll", "dxgi.dll", "xinput1_3.dll", "xinput1_4.dll",
+                                                 "xinput9_1_0.dll"};
+    bool fromGame = true;
+    for (const char* n : kNeverFromGame)
+        if (!_stricmp(dll.c_str(), n)) fromGame = false;
+    // a helper DLL one game needs, shipped in the package in x86\games\<program name> (a folder): looked at before
+    // the game's folder (Dragon Dance: dxwrapper's ddraw.dll, which its folder lacks; Batman: our libusb0.dll, its
+    // I/O board, in place of the game's own)
+    std::wstring extra;
+    if (bytes.empty() && !g_ours32.empty()) {
+        const std::wstring& prog = ProgramPathW();
+        size_t k = prog.find_last_of(L"\\/");
+        std::wstring stem = prog.substr(k == std::wstring::npos ? 0 : k + 1);
+        if (size_t d = stem.find_last_of(L'.'); d != std::wstring::npos) stem.resize(d);
+        if (!stem.empty()) bytes = ReadFile32(extra = g_ours32 + L"games\\" + stem + L"\\" + wname);
+        if (!bytes.empty()) {
+            Log("32-bit %s: the package's helper for this game (%ls)", dll.c_str(), extra.c_str());
+            g_dllPath32[dll] = extra;   // (its settings file, ddraw.ini, is read from beside it)
+        }
+    }
+    if (bytes.empty() && fromGame && !g_folder32.empty()) bytes = ReadFile32(g_folder32 + wname);
     if (bytes.empty()) return nullptr;   // in neither folder: a system DLL (bridged)
+    {
+        uint64_t hash = 1469598103934665603ull;
+        for (uint8_t c : bytes) hash = (hash ^ c) * 1099511628211ull;
+        hash ^= (uint64_t)bytes.size() << 40;
+        auto same = g_dllHash32.find(hash);
+        if (same != g_dllHash32.end())
+            for (auto& m : g_dlls)
+                if (m.name == same->second) {
+                    Log("32-bit %s: the same file as %s, which is loaded: that copy", dll.c_str(), m.name.c_str());
+                    g_dllAlias32[dll] = m.name;
+                    return &m;
+                }
+        g_dllHash32[hash] = dll;
+    }
     g_dlls.push_back({dll});
     Mod32& m = g_dlls.back();
     if (!MapImage32(bytes, m.img, dll, true)) {
         g_dlls.pop_back();
+        for (auto it = g_dllHash32.begin(); it != g_dllHash32.end(); ++it)
+            if (it->second == dll) {
+                g_dllHash32.erase(it);
+                break;
+            }
         return nullptr;
     }
     return &m;
@@ -2453,8 +3549,13 @@ static bool MapImage32(const std::vector<uint8_t>& file, LoadedImage32& out, con
         return false;
     }
     const auto& oh = nt->OptionalHeader;
-    uint8_t* base = (uint8_t*)LowAlloc((void*)(uintptr_t)oh.ImageBase, oh.SizeOfImage);
-    bool moved = false;
+    // a DLL that can move and wants to sit low (0x10000000, the usual default) goes above 0x50000000: the low part
+    // stays one big free area for the program's own big blocks (Cars 2 reserves 996 MB at start; fmod_event sat at
+    // 0x10000000 right in the middle of it)
+    bool keepLow = !isDll || oh.ImageBase >= 0x50000000 || !oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size ||
+                   (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED);
+    uint8_t* base = keepLow ? (uint8_t*)LowAlloc((void*)(uintptr_t)oh.ImageBase, oh.SizeOfImage) : AllocBelow4G(oh.SizeOfImage, 0x50000000);
+    bool moved = !keepLow && base;
     if (!base) {
         base = AllocBelow4G(oh.SizeOfImage, 0x20000000);
         moved = true;
@@ -2471,6 +3572,21 @@ static bool MapImage32(const std::vector<uint8_t>& file, LoadedImage32& out, con
                    std::min<size_t>(sec[i].SizeOfRawData, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData));
     int32_t delta = (int32_t)((uint32_t)(uintptr_t)base - oh.ImageBase);
     const auto& rd = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    std::vector<uint8_t> relocMap(oh.SizeOfImage + 8, 0);   // FsToGs: bytes the relocation table points at
+    if (rd.Size) {
+        uint8_t* p = base + rd.VirtualAddress, *end = p + rd.Size;
+        while (p < end) {
+            auto blk = (IMAGE_BASE_RELOCATION*)p;
+            if (!blk->SizeOfBlock) break;
+            auto ent = (uint16_t*)(blk + 1);
+            for (unsigned k = 0; k < (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / 2; k++)
+                if ((ent[k] >> 12) == IMAGE_REL_BASED_HIGHLOW) {
+                    size_t at = blk->VirtualAddress + (ent[k] & 0xFFF);
+                    for (size_t b = 0; b < 4 && at + b < relocMap.size(); b++) relocMap[at + b] = 1;
+                }
+            p += blk->SizeOfBlock;
+        }
+    }
     if (delta && rd.Size) {
         uint8_t* p = base + rd.VirtualAddress, *end = p + rd.Size;
         while (p < end) {
@@ -2489,7 +3605,7 @@ static bool MapImage32(const std::vector<uint8_t>& file, LoadedImage32& out, con
     const auto& id = oh.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (id.Size) {
         for (auto imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + id.VirtualAddress); imp->Name; imp++) {
-            std::string dll = Lower((const char*)(base + imp->Name));
+            std::string dll = CrtDll32(Lower((const char*)(base + imp->Name)));
             auto thunk = (IMAGE_THUNK_DATA32*)(base + imp->FirstThunk);
             auto names = (IMAGE_THUNK_DATA32*)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
             for (; names->u1.AddressOfData; names++, thunk++) {
@@ -2505,6 +3621,22 @@ static bool MapImage32(const std::vector<uint8_t>& file, LoadedImage32& out, con
                         bridged++;
                         continue;
                     }
+                    {
+                        bool spied = false;
+                        for (size_t k = 0; k < sizeof(g_watch32) / sizeof(g_watch32[0]) && !spied; k++) {
+                            Watched32& w = g_watch32[k];
+                            if (dll != w.dll || fn != w.fn || !(w.real = Export32(*m, fn, 0))) continue;
+                            g_fn.push_back({dll + "!" + fn + " (watched)", kSpyWatched32[k], w.args, false});
+                            thunk->u1.Function = MakeThunk32((uint32_t)(g_fn.size() - 1));
+                            spied = true;
+                        }
+                        if (spied) {
+                            auto& d = g_deps32[self];
+                            if (std::find(d.begin(), d.end(), dll) == d.end()) d.push_back(dll);
+                            bridged++;
+                            continue;
+                        }
+                    }
                     {   // started before the DLL that imports it (StartDlls32)
                         auto& d = g_deps32[self];
                         if (std::find(d.begin(), d.end(), dll) == d.end()) d.push_back(dll);
@@ -2517,19 +3649,34 @@ static bool MapImage32(const std::vector<uint8_t>& file, LoadedImage32& out, con
                     }
                 }
                 Bridged b{dll + "!" + fn, nullptr, 0, true};
-                b.target = ResolveFor32(dll, fn, b.args, b.cdecl_);   // ("#n" by ordinal: Winsock knows its numbers)
+                if ((b.target = XpFor32(self, dll, fn, b.args))) b.cdecl_ = false;
+                else b.target = ResolveFor32(dll, fn, b.args, b.cdecl_);   // ("#n" by ordinal: Winsock knows its numbers)
                 (b.target ? bridged : missing)++;
-                if (!b.target) out.missing.push_back(b.name);
+                if (!b.target) {
+                    out.missing.push_back(b.name);
+                    // a missing Windows function still takes its arguments off the stack when it returns (a
+                    // __stdcall one given "caller cleans" left them there and the caller's stack was off by that)
+                    if (const ArgRow* r = FindArgs(RealDll32(dll), fn)) b.args = r->bytes / 4, b.cdecl_ = r->cdecl_ != 0;
+                    b.missingRet = MissingRet32(dll, fn);
+                }
                 g_fn.push_back(b);
                 thunk->u1.Function = MakeThunk32((uint32_t)(g_fn.size() - 1));
             }
         }
     }
     int fs = 0;
+    // packed (an executable section with nothing in the file, which the image's own start code fills: UPX): its code
+    // is not there yet, and the packed data must stay as it is; done when it has unpacked itself (FixPackedFs32)
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        if ((sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) && !sec[i].SizeOfRawData && sec[i].Misc.VirtualSize > 0x1000)
+            out.packed = true;
+    if (out.packed) Log("32-bit %s is packed: its code is fixed up once it has unpacked itself", self.c_str());
+    for (int i = 0; i < nt->FileHeader.NumberOfSections && !out.packed; i++)
         if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)
-            fs += FsToGs(base + sec[i].VirtualAddress, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData);
+            fs += FsToGs(base + sec[i].VirtualAddress, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData,
+                         rd.Size ? relocMap.data() + sec[i].VirtualAddress : nullptr);
     if (fs) Log("32-bit %s: %d thread block accesses moved from FS to GS", self.c_str(), fs);
+    RedirectBuiltIns32(base, nt->FileHeader.TimeDateStamp, oh.SizeOfImage);
     LowProtect(g_arena, 0x40000, PAGE_EXECUTE_READWRITE);   // switch code + thunks; State is written at run time
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         DWORD ch = sec[i].Characteristics;
@@ -2553,14 +3700,23 @@ static bool MapImage32(const std::vector<uint8_t>& file, LoadedImage32& out, con
     return true;
 }
 
-bool MapProgram32(const std::vector<uint8_t>& file, LoadedImage32& out) { return MapImage32(file, out, "program", false); }
+bool MapProgram32(const std::vector<uint8_t>& file, LoadedImage32& out) {
+    if (file.size() > 0x40 + 24) {   // FileHeader.Characteristics: IMAGE_FILE_LARGE_ADDRESS_AWARE
+        uint32_t pe = *(const uint32_t*)(file.data() + 0x3C);
+        if (pe + 24 <= file.size() && (*(const uint16_t*)(file.data() + pe + 22) & IMAGE_FILE_LARGE_ADDRESS_AWARE)) {
+            g_laa32 = true;
+            Log("32-bit program is large address aware: memory from 2 to 4 GB too");
+        }
+    }
+    return MapImage32(file, out, "program", false);
+}
 
 // a 32-bit thread block where this thread's FS points in 32-bit mode
 // the 32-bit process block (PEB): 32-bit code reads it straight from FS:[0x30]
 static uint8_t* g_peb32 = nullptr;
 static uint8_t* MakePeb32() {
     if (g_peb32) return g_peb32;
-    g_peb32 = (uint8_t*)HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, 0x1000);
+    g_peb32 = (uint8_t*)LoaderAlloc(HEAP_ZERO_MEMORY, 0x1000);
     if (!g_peb32) return nullptr;
     SYSTEM_INFO si;
     GetNativeSystemInfo(&si);
@@ -2576,14 +3732,14 @@ static uint8_t* MakePeb32() {
     *(uint32_t*)(g_peb32 + 0xB0) = 2;                                      // OSPlatformId (NT)
     *(uint32_t*)(g_peb32 + 0x88) = 1;                                      // NumberOfHeaps
     // RTL_USER_PROCESS_PARAMETERS (32-bit layout): flags, the image path and the command line as UNICODE_STRINGs
-    uint8_t* pp = (uint8_t*)HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, 0x400);
+    uint8_t* pp = (uint8_t*)LoaderAlloc(HEAP_ZERO_MEMORY, 0x400);
     if (pp) {
         *(uint32_t*)(pp + 0x00) = 0x2A0;   // MaximumLength
         *(uint32_t*)(pp + 0x04) = 0x2A0;   // Length
         *(uint32_t*)(pp + 0x08) = 1;       // Flags: normalized
         auto ustr = [&](size_t at, const wchar_t* w) {
             size_t n = wcslen(w);
-            wchar_t* low = (wchar_t*)HeapAlloc(LowHeap(), 0, (n + 1) * 2);
+            wchar_t* low = (wchar_t*)LoaderAlloc(0, (n + 1) * 2);
             memcpy(low, w, (n + 1) * 2);
             *(uint16_t*)(pp + at) = (uint16_t)(n * 2);
             *(uint16_t*)(pp + at + 2) = (uint16_t)(n * 2 + 2);
@@ -2601,7 +3757,7 @@ static uint8_t* MakePeb32() {
 static uint32_t TlsBlock32(uint32_t dir) {
     auto d = (const IMAGE_TLS_DIRECTORY32*)(uintptr_t)dir;
     uint32_t tmpl = d->StartAddressOfRawData, len = d->EndAddressOfRawData - d->StartAddressOfRawData;
-    uint8_t* block = (uint8_t*)HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, len + d->SizeOfZeroFill + 16);
+    uint8_t* block = (uint8_t*)LoaderAlloc(HEAP_ZERO_MEMORY, len + d->SizeOfZeroFill + 16);
     if (block && len) memcpy(block, (const void*)(uintptr_t)tmpl, len);
     return (uint32_t)(uintptr_t)block;
 }
@@ -2609,7 +3765,7 @@ static uint32_t TlsBlock32(uint32_t dir) {
 // crashed in its first one)
 static std::vector<uint32_t> g_tlsDlls;   // slot i + 1 -> its TLS directory
 static uint32_t MakeTls32() {
-    uint32_t* arr = (uint32_t*)HeapAlloc(LowHeap(), HEAP_ZERO_MEMORY, 64 * 4);
+    uint32_t* arr = (uint32_t*)LoaderAlloc(HEAP_ZERO_MEMORY, 64 * 4);
     if (!arr) return 0;
     if (g_img32->tlsDir) {
         auto d = (const IMAGE_TLS_DIRECTORY32*)(uintptr_t)g_img32->tlsDir;
@@ -2700,6 +3856,17 @@ static uint8_t* MakeTeb32(uint32_t stackTop, uint32_t stackBottom) {
 static LONG CALLBACK Watch32(PEXCEPTION_POINTERS e) {
     DWORD code = e->ExceptionRecord->ExceptionCode;
     if (code == 0x406D1388 || code == DBG_PRINTEXCEPTION_C || code == 0x4001000A) return EXCEPTION_CONTINUE_SEARCH;
+    if (code == 0xC0000005 && e->ContextRecord->SegCs == 0x23) {   // an FS access in a packed image not fixed yet
+        uint32_t pc = (uint32_t)e->ContextRecord->Rip;
+        LoadedImage32* im = PackedImageAt32(pc);
+        if (im && *(const uint8_t*)(uintptr_t)pc == 0x64 && FixPackedFs32(*im, "at its first FS access") &&
+            *(const uint8_t*)(uintptr_t)pc == 0x65)
+            return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == 0xC0000008) {   // a closed handle: answered as ERROR_INVALID_HANDLE (BadHandleLog); logged a few times only
+        static std::atomic<int> n{0};   // (Contra: 5000+ a run, each a log line)
+        if (n++ >= 10) return EXCEPTION_CONTINUE_SEARCH;
+    }
     Log("32-bit run: exception 0x%08lx at %p (cs %04x, esp %08llx, last function %s)", code, e->ExceptionRecord->ExceptionAddress,
         e->ContextRecord->SegCs, e->ContextRecord->Rsp & 0xFFFFFFFF,
         HasState32() && St()->index < g_fn.size() ? g_fn[St()->index].name.c_str() : "-");
@@ -2707,9 +3874,40 @@ static LONG CALLBACK Watch32(PEXCEPTION_POINTERS e) {
         void* at = e->ExceptionRecord->ExceptionAddress;
         const char* mn = MappedImageName(at);
         uint8_t* mb = (uint8_t*)MappedImageBase(at);
+        if (HasState32() && St()->esp32)
+            Log("  called by 32-bit code at %08x", *(const uint32_t*)(uintptr_t)St()->esp32);
         Log("  in %s+0x%llx, %s %p, rcx %p rdx %p r8 %p", mn ? mn : "?", mb ? (unsigned long long)((uint8_t*)at - mb) : 0ull,
             e->ExceptionRecord->ExceptionInformation[0] ? "write" : "read", (void*)e->ExceptionRecord->ExceptionInformation[1],
             (void*)e->ContextRecord->Rcx, (void*)e->ContextRecord->Rdx, (void*)e->ContextRecord->R8);
+    }
+    if (e->ContextRecord->SegCs == 0x23 && GetEnvironmentVariableA("ARCADE_DUMP32", nullptr, 0) > 0) {
+        // env ARCADE_DUMP32: the mapped 32-bit DLL the fault is in, as it is in memory (unpacked), to LocalState
+        // dump_<name>.bin, once per DLL (to read packed DLLs' code on the PC)
+        static std::vector<std::string> done;
+        uint32_t pc = (uint32_t)e->ContextRecord->Rip;
+        for (Mod32& m : g_dlls) {
+            if (pc < m.img.base || pc >= m.img.base + m.img.size) continue;
+            if (std::find(done.begin(), done.end(), m.name) != done.end()) break;
+            done.push_back(m.name);
+            wchar_t local[MAX_PATH] = L"";
+            if (!GetEnvironmentVariableW(L"ARCADE_LOCAL", local, MAX_PATH)) break;
+            std::wstring out = std::wstring(local) + L"\\dump_" + std::wstring(m.name.begin(), m.name.end()) + L".bin";
+            HANDLE f = CreateFile2FromAppW(out.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+            if (f == INVALID_HANDLE_VALUE) break;
+            for (uint32_t at = m.img.base; at < m.img.base + m.img.size; at += 0x1000) {   // page by page (some may be off)
+                static uint8_t zero[0x1000];
+                MEMORY_BASIC_INFORMATION mbi;
+                const void* src = VirtualQuery((void*)(uintptr_t)at, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+                                          !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+                                      ? (const void*)(uintptr_t)at
+                                      : zero;
+                DWORD w = 0;
+                WriteFile(f, src, 0x1000, &w, nullptr);
+            }
+            CloseHandle(f);
+            Log("  32-bit DLL %s saved as it is in memory (base %08x, %u bytes)", m.name.c_str(), m.img.base, m.img.size);
+            break;
+        }
     }
     if (e->ContextRecord->SegCs == 0x23) {   // 32-bit code: the top of its stack (a return address after a bad call)
         const uint32_t* sp = (const uint32_t*)(uintptr_t)(uint32_t)e->ContextRecord->Rsp;
@@ -3059,6 +4257,18 @@ static Mod32* FindDllByName32(const std::string& dll) {
         if (m.name == dll) return &m;
     return nullptr;
 }
+static std::string ModNameAt32(uint32_t at) {   // the mapped 32-bit DLL holding an address ("" for others)
+    for (auto& m : g_dlls)
+        if (at >= m.img.base && at < (uint64_t)m.img.base + m.img.size) return m.name;
+    return "";
+}
+static LoadedImage32* PackedImageAt32(uint64_t at) {
+    if (g_img32 && g_img32->packed && at >= g_img32->base && at < (uint64_t)g_img32->base + g_img32->size)
+        return const_cast<LoadedImage32*>(g_img32);
+    for (auto& m : g_dlls)
+        if (m.img.packed && at >= m.img.base && at < (uint64_t)m.img.base + m.img.size) return &m.img;
+    return nullptr;
+}
 static bool InMappedImage32(uint64_t at) {
     if (g_img32 && at >= g_img32->base && at < (uint64_t)g_img32->base + g_img32->size) return true;
     for (auto& m : g_dlls)
@@ -3101,8 +4311,9 @@ const std::wstring& ProgramPathW();
 static std::wstring ModulePath32(uint64_t m) {
     if (!(uint32_t)m || (uint32_t)m == MainImageBase32()) return ProgramPathW();
     if (Mod32* d = FindDll32(m)) {
+        auto it = g_dllPath32.find(d->name);
+        if (it != g_dllPath32.end()) return it->second;
         std::wstring n(d->name.begin(), d->name.end());
-        std::vector<uint8_t> probe;
         return g_folder32 + n;
     }
     return L"";
@@ -3126,12 +4337,144 @@ static uint64_t B_GetModuleFileNameA(uint64_t m, uint64_t out, uint64_t size) {
     return n;
 }
 // psapi GetModuleInformation for 32-bit programs: MODULEINFO { base, size, entry } of the program or one of its DLLs
+// psapi EnumProcessModules for 32-bit programs: the program and the 32-bit DLLs we mapped, as 4-byte handles (the
+// 64-bit one wrote 8-byte handles of 64-bit DLLs into the 4-byte list: Senjin Aleste's module scan broke its heap)
+static uint64_t B_EnumProcessModules(uint64_t, uint64_t list, uint64_t cb, uint64_t needed) {
+    std::vector<uint32_t> mods;
+    mods.push_back(MainImageBase32());
+    for (auto& m : g_dlls)
+        if (m.img.base) mods.push_back((uint32_t)m.img.base);
+    uint32_t bytes = (uint32_t)(mods.size() * 4);
+    if (needed) *(uint32_t*)(uintptr_t)(uint32_t)needed = bytes;
+    uint32_t room = (uint32_t)cb / 4;
+    uint32_t* out = (uint32_t*)(uintptr_t)(uint32_t)list;
+    for (size_t i = 0; out && i < mods.size() && i < room; i++) out[i] = mods[i];
+    return 1;
+}
+static uint64_t B_EnumProcessModulesEx(uint64_t p, uint64_t list, uint64_t cb, uint64_t needed, uint64_t) {
+    return B_EnumProcessModules(p, list, cb, needed);
+}
+// SetFilePointerEx(handle, LARGE_INTEGER distance, PLARGE_INTEGER newPos, method): a 32-bit program passes the
+// distance as two 4-byte halves (5 arguments); they were handed on as separate arguments (newPos = the high half,
+// method = newPos): every seek of Senjin Aleste's packed data failed. The file shim (NAS) or Windows' own then.
+static uint64_t B_SetFilePointerEx(uint64_t h, uint64_t lo, uint64_t hi, uint64_t now, uint64_t how) {
+    typedef BOOL(WINAPI * sfp_t)(HANDLE, LARGE_INTEGER, PLARGE_INTEGER, DWORD);
+    static sfp_t f = (sfp_t)FindFn32("SetFilePointerEx");
+    LARGE_INTEGER to, got = {};
+    to.QuadPart = (int64_t)(((uint64_t)(uint32_t)hi << 32) | (uint32_t)lo);
+    BOOL ok = f((HANDLE)(intptr_t)(int32_t)(uint32_t)h, to, &got, (DWORD)how);
+    if (ok && (uint32_t)now) memcpy((void*)(uintptr_t)(uint32_t)now, &got, 8);
+    return ok;
+}
+static uint64_t B_SetFileValidData(uint64_t h, uint64_t lo, uint64_t hi) {
+    (void)h, (void)lo, (void)hi;
+    return TRUE;   // (an app may not; the file grows as it is written)
+}
+// --- bcrypt for 32-bit programs (Senjin Aleste decrypts its data with AES): Windows' own, with its handles (64-bit
+// pointers) kept in a table and handed out as small numbers; strings and buffers are the program's own (below 4 GB).
+// Padding info (BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO holds pointers) is not converted: none of ours passes one.
+static std::mutex g_bcLock;
+static std::vector<void*> g_bcHandles;   // number = index + 0x100
+static uint32_t BcPut(void* h) {
+    std::lock_guard<std::mutex> g(g_bcLock);
+    for (size_t i = 0; i < g_bcHandles.size(); i++)
+        if (!g_bcHandles[i]) return g_bcHandles[i] = h, (uint32_t)(i + 0x100);
+    g_bcHandles.push_back(h);
+    return (uint32_t)(g_bcHandles.size() - 1 + 0x100);
+}
+static void* BcGet(uint64_t n) {
+    std::lock_guard<std::mutex> g(g_bcLock);
+    uint32_t i = (uint32_t)n - 0x100;
+    return (uint32_t)n >= 0x100 && i < g_bcHandles.size() ? g_bcHandles[i] : nullptr;
+}
+static void BcDrop(uint64_t n) {
+    std::lock_guard<std::mutex> g(g_bcLock);
+    uint32_t i = (uint32_t)n - 0x100;
+    if ((uint32_t)n >= 0x100 && i < g_bcHandles.size()) g_bcHandles[i] = nullptr;
+}
+#define P32(x) ((void*)(uintptr_t)(uint32_t)(x))
+static uint64_t B_BCryptOpenAlgorithmProvider(uint64_t out, uint64_t alg, uint64_t impl, uint64_t flags) {
+    BCRYPT_ALG_HANDLE h = nullptr;
+    NTSTATUS r = BCryptOpenAlgorithmProvider(&h, (LPCWSTR)P32(alg), (LPCWSTR)P32(impl), (ULONG)flags);
+    if (r >= 0 && out) *(uint32_t*)P32(out) = BcPut(h);
+    Log("32-bit bcrypt: %ls opened (0x%08x)", alg ? (const wchar_t*)P32(alg) : L"?", (unsigned)r);
+    return (uint32_t)r;
+}
+static uint64_t B_BCryptCloseAlgorithmProvider(uint64_t h, uint64_t flags) {
+    NTSTATUS r = BCryptCloseAlgorithmProvider(BcGet(h), (ULONG)flags);
+    BcDrop(h);
+    return (uint32_t)r;
+}
+static uint64_t B_BCryptSetProperty(uint64_t h, uint64_t prop, uint64_t in, uint64_t cb, uint64_t flags) {
+    return (uint32_t)BCryptSetProperty(BcGet(h), (LPCWSTR)P32(prop), (PUCHAR)P32(in), (ULONG)cb, (ULONG)flags);
+}
+static uint64_t B_BCryptGetProperty(uint64_t h, uint64_t prop, uint64_t out, uint64_t cb, uint64_t got, uint64_t flags) {
+    return (uint32_t)BCryptGetProperty(BcGet(h), (LPCWSTR)P32(prop), (PUCHAR)P32(out), (ULONG)cb, (ULONG*)P32(got), (ULONG)flags);
+}
+static uint64_t B_BCryptGenerateSymmetricKey(uint64_t alg, uint64_t out, uint64_t obj, uint64_t cbObj, uint64_t secret,
+                                             uint64_t cbSecret, uint64_t flags) {
+    BCRYPT_KEY_HANDLE k = nullptr;
+    NTSTATUS r = BCryptGenerateSymmetricKey(BcGet(alg), &k, (PUCHAR)P32(obj), (ULONG)cbObj, (PUCHAR)P32(secret),
+                                            (ULONG)cbSecret, (ULONG)flags);
+    if (r >= 0 && out) *(uint32_t*)P32(out) = BcPut(k);
+    return (uint32_t)r;
+}
+static uint64_t B_BCryptEncrypt(uint64_t k, uint64_t in, uint64_t cbIn, uint64_t pad, uint64_t iv, uint64_t cbIv,
+                                uint64_t out, uint64_t cbOut, uint64_t got, uint64_t flags) {
+    return (uint32_t)BCryptEncrypt(BcGet(k), (PUCHAR)P32(in), (ULONG)cbIn, P32(pad), (PUCHAR)P32(iv), (ULONG)cbIv,
+                                   (PUCHAR)P32(out), (ULONG)cbOut, (ULONG*)P32(got), (ULONG)flags);
+}
+static uint64_t B_BCryptDecrypt(uint64_t k, uint64_t in, uint64_t cbIn, uint64_t pad, uint64_t iv, uint64_t cbIv,
+                                uint64_t out, uint64_t cbOut, uint64_t got, uint64_t flags) {
+    return (uint32_t)BCryptDecrypt(BcGet(k), (PUCHAR)P32(in), (ULONG)cbIn, P32(pad), (PUCHAR)P32(iv), (ULONG)cbIv,
+                                   (PUCHAR)P32(out), (ULONG)cbOut, (ULONG*)P32(got), (ULONG)flags);
+}
+static uint64_t B_BCryptDestroyKey(uint64_t k) {
+    NTSTATUS r = BCryptDestroyKey(BcGet(k));
+    BcDrop(k);
+    return (uint32_t)r;
+}
+// RtlGenRandom (advapi32!SystemFunction036, also through api-ms-win-security-systemfunctions): random bytes from
+// the system's generator (the console has it under bcrypt). Senjin Aleste's runtime asks for it by name and quit
+// silently when it was not there
+// folders made by a 32-bit program: cabinet drives first (RedirectCabinetPath), then the NAS shim or Windows
+static uint64_t B_CreateDirectoryA32(uint64_t name, uint64_t sa) {
+    const char* n = (const char*)(uintptr_t)(uint32_t)name;
+    std::string cab;
+    if (RedirectCabinetPath(n, cab)) n = cab.c_str();
+    typedef BOOL(WINAPI * f_t)(LPCSTR, void*);
+    static f_t f = (f_t)FindFn32("CreateDirectoryA");
+    BOOL ok = f ? f(n, nullptr) : FALSE;
+    if (LogOpens()) Log("32-bit makes folder %s -> %d (error %lu)", n ? n : "(null)", ok, ok ? 0 : GetLastError());
+    return ok;
+}
+static uint64_t B_CreateDirectoryW32(uint64_t name, uint64_t sa) {
+    const wchar_t* n = (const wchar_t*)(uintptr_t)(uint32_t)name;
+    std::wstring cabW;
+    if (n) {
+        std::string a, cab;
+        for (const wchar_t* c = n; *c; c++) a += (char)*c;
+        if (RedirectCabinetPath(a.c_str(), cab)) cabW.assign(cab.begin(), cab.end()), n = cabW.c_str();
+    }
+    typedef BOOL(WINAPI * f_t)(LPCWSTR, void*);
+    static f_t f = (f_t)FindFn32("CreateDirectoryW");
+    return f ? f(n, nullptr) : FALSE;
+}
+static uint64_t B_RtlGenRandom32(uint64_t buf, uint64_t len) {
+    if (!(uint32_t)buf) return 0;
+    return BCryptGenRandom(nullptr, (PUCHAR)(uintptr_t)(uint32_t)buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
+static uint64_t B_BCryptGenRandom(uint64_t alg, uint64_t buf, uint64_t cb, uint64_t flags) {
+    if (!BcGet(alg)) flags |= BCRYPT_USE_SYSTEM_PREFERRED_RNG;
+    return (uint32_t)BCryptGenRandom(BcGet(alg), (PUCHAR)P32(buf), (ULONG)cb, (ULONG)flags);
+}
+#undef P32
 static uint64_t B_GetModuleInformation(uint64_t, uint64_t m, uint64_t out, uint64_t cb) {
     if (!out || (uint32_t)cb < 12) return 0;
     uint32_t* mi = (uint32_t*)(uintptr_t)(uint32_t)out;
     uint32_t base = (uint32_t)m ? (uint32_t)m : MainImageBase32();
     const uint8_t* b = (const uint8_t*)(uintptr_t)base;
-    if (!base || b[0] != 'M' || b[1] != 'Z') { SetLastError(ERROR_INVALID_HANDLE); return 0; }
+    if (!IsImage32(base)) { SetLastError(ERROR_INVALID_HANDLE); return 0; }
     auto nt = (const IMAGE_NT_HEADERS32*)(b + ((const IMAGE_DOS_HEADER*)b)->e_lfanew);
     mi[0] = base;
     mi[1] = nt->OptionalHeader.SizeOfImage;

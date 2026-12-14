@@ -372,12 +372,15 @@ extern "C" HRESULT WINAPI DirectSoundCreate8(const GUID*, void** out, void*) {
 extern "C" HRESULT WINAPI DirectSoundCreate(const GUID* g, void** out, void* outer) { return DirectSoundCreate8(g, out, outer); }
 typedef BOOL(CALLBACK* DSEnumA)(GUID*, LPCSTR, LPCSTR, void*);
 typedef BOOL(CALLBACK* DSEnumW)(GUID*, LPCWSTR, LPCWSTR, void*);
+// as Windows lists them: "Primary Sound Driver" (no GUID), then each device with its own GUID. FMOD Ex counts only
+// the second kind (Batman: "no drivers" with the first alone, and its start failed)
+static GUID g_speakers = {0x6A7E5C11, 0x3B2D, 0x4F60, {0x9A, 0x51, 0x47, 0x56, 0x5D, 0x0E, 0x12, 0x01}};
 extern "C" HRESULT WINAPI DirectSoundEnumerateA(DSEnumA cb, void* ctx) {
-    if (cb) cb(nullptr, "Primary Sound Driver", "", ctx);
+    if (cb && cb(nullptr, "Primary Sound Driver", "", ctx)) cb(&g_speakers, "Speakers", "{0.0.0.00000000}.{6a7e5c11-3b2d-4f60-9a51-47565d0e1201}", ctx);
     return S_OK;
 }
 extern "C" HRESULT WINAPI DirectSoundEnumerateW(DSEnumW cb, void* ctx) {
-    if (cb) cb(nullptr, L"Primary Sound Driver", L"", ctx);
+    if (cb && cb(nullptr, L"Primary Sound Driver", L"", ctx)) cb(&g_speakers, L"Speakers", L"{0.0.0.00000000}.{6a7e5c11-3b2d-4f60-9a51-47565d0e1201}", ctx);
     return S_OK;
 }
 extern "C" HRESULT WINAPI DirectSoundCaptureCreate(const GUID*, void** out, void*) {
@@ -391,7 +394,7 @@ extern "C" HRESULT WINAPI DirectSoundFullDuplexCreate(void*, void*, void*, void*
     return 0x88780078;
 }
 extern "C" HRESULT WINAPI GetDeviceID(const GUID* in, GUID* out) {
-    if (out) memset(out, 0, sizeof *out);
+    if (out) *out = g_speakers;   // every playback device asked for is that one
     return S_OK;
 }
 extern "C" HRESULT WINAPI DllCanUnloadNow() { return S_FALSE; }

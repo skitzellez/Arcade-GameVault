@@ -64,4 +64,36 @@ __declspec(naked) void msvcrt_CxxFrameHandler() { __asm jmp __CxxFrameHandler3 }
 
 void __cdecl terminate() { abort(); }   // ?terminate@@YAXXZ (the old runtime exported it; the static one has none)
 
+// the old runtime's own C++ exception class (global, not std::): DLLs built against msvcrt (d3dx10_43, d3dx11_43,
+// libusb0) derive from it and import its members. Same layout: the table, the text, whether the text is ours to free
+class __declspec(dllexport) exception {
+public:
+    exception() : m_what(nullptr), m_free(0) {}
+    exception(const char* const& w) : m_what(nullptr), m_free(0) { Copy(w); }
+    exception(const exception& o) : m_what(nullptr), m_free(0) { o.m_free ? Copy(o.m_what) : (void)(m_what = o.m_what); }
+    exception& operator=(const exception& o) {
+        if (this != &o) {
+            Drop();
+            o.m_free ? Copy(o.m_what) : (void)(m_what = o.m_what);
+        }
+        return *this;
+    }
+    virtual ~exception() { Drop(); }
+    virtual const char* what() const { return m_what ? m_what : "Unknown exception"; }
+private:
+    void Copy(const char* w) {
+        if (!w) return;
+        size_t n = strlen(w) + 1;
+        char* c = (char*)malloc(n);
+        if (c) memcpy(c, w, n), m_what = c, m_free = 1;
+    }
+    void Drop() {
+        if (m_free) free((void*)m_what);
+        m_what = nullptr, m_free = 0;
+    }
+    const char* m_what;
+    int m_free;
+};
+static_assert(sizeof(exception) == 12, "old exception layout");
+
 BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }

@@ -50,8 +50,15 @@ void PadKeys(unsigned char* k) {
     set(view && (b & 0x10), 0x3B, 0x3B);         // View + Menu: F1
     set(view && (b & 0x100), 0x39, 0x39);        // View + LB: Space
 }
-HRESULT STDMETHODCALLTYPE QI(Obj* self, REFIID, void** out) {
+HRESULT STDMETHODCALLTYPE QI(Obj* self, REFIID iid, void** out) {
     if (!out) return E_POINTER;
+    // IDirectInputJoyConfig8 (controller settings): not here (Sega's APM3 board stand-in asks for it and calls its
+    // GetConfig, a function our objects do not have)
+    static const GUID kJoyConfig8 = {0xeb0d7dfa, 0x1990, 0x4f27, {0xb4, 0xd6, 0xed, 0xf2, 0xee, 0xc4, 0xa4, 0x4c}};
+    if (!memcmp(&iid, &kJoyConfig8, sizeof(GUID))) {
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
     InterlockedIncrement(&self->refs);
     *out = self;
     return S_OK;

@@ -327,6 +327,34 @@ static HANDLE WINAPI N_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECUR
     std::wstring ov = Overlay(rel);
     bool write = (acc & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0 || disp == CREATE_ALWAYS || disp == CREATE_NEW ||
                  disp == TRUNCATE_EXISTING;
+    if (disp == OPEN_EXISTING || disp == OPEN_ALWAYS) {   // a settings file the game needs fixed: its own copy, fixed
+        size_t k = rel.find_last_of(L'\\');
+        std::wstring file = rel.substr(k == std::wstring::npos ? 0 : k + 1);
+        if (!_wcsicmp(file.c_str(), L"LocalSettings.txt")) {
+            std::vector<uint8_t> data;
+            bool have = false;
+            if (LocalExists(ov)) {
+                HANDLE i = CreateFile2FromAppW(ov.c_str(), GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, nullptr);
+                if (i != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER sz;
+                    if (GetFileSizeEx(i, &sz) && sz.QuadPart < (1 << 20)) {
+                        data.resize((size_t)sz.QuadPart);
+                        DWORD n = 0;
+                        have = ReadFile(i, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size();
+                    }
+                    CloseHandle(i);
+                }
+            } else {
+                have = NetFsReadAll(name, data);
+            }
+            if (have && FixGameSettings(file, data)) {
+                MakeDirs(ov.substr(0, ov.find_last_of(L'\\')));
+                HANDLE o = CreateFile2FromAppW(ov.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+                DWORD w = 0;
+                if (o != INVALID_HANDLE_VALUE) WriteFile(o, data.data(), DWORD(data.size()), &w, nullptr), CloseHandle(o);
+            }
+        }
+    }
     if (write || LocalExists(ov)) {   // written by the game: its own copy (made from the share's the first time)
         if (write && !LocalExists(ov)) {
             MakeDirs(ov.substr(0, ov.find_last_of(L'\\')));
@@ -431,10 +459,22 @@ template <typename R, typename... A> R Real(const char* name, A... a) {
     }
     return f(a...);
 }
+// (diagnosis) NAS handles closed: which file, by which thread, so a later use of one is explained in the log
+static std::map<uintptr_t, std::pair<std::wstring, DWORD>> g_closed;
+std::wstring NetFsClosedInfoImpl(void* h) {
+    std::lock_guard<std::recursive_mutex> l(g_lock);
+    auto it = g_closed.find((uintptr_t)h);
+    if (it == g_closed.end()) return L"";
+    return it->second.first + L" (closed by thread " + std::to_wstring(it->second.second) + L")";
+}
 BOOL WINAPI N_CloseHandle(HANDLE h) {
     {
         std::lock_guard<std::recursive_mutex> l(g_lock);
         if (NetFile* f = FileOf(h)) {
+            if (f->refs <= 1) {
+                if (g_closed.size() > 8192) g_closed.clear();
+                g_closed[(uintptr_t)h] = {f->rel, GetCurrentThreadId()};
+            }
             if (--f->refs <= 0) {
                 if (f->fh && g_ctx) g_api.close(g_ctx, f->fh);
                 delete f;
@@ -929,4 +969,5 @@ bool NetFsMount(const std::wstring& exeUrl, const std::wstring& rootUrl, const s
     return true;
 }
 
+std::wstring NetFsClosedInfo(void* h) { return NetFsClosedInfoImpl(h); }
 }  // namespace arcade

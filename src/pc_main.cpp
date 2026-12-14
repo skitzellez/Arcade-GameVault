@@ -40,6 +40,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     arcade::ChooseProfile(argv[1]);
     static arcade::LoadedImage32 img32;
+    std::wstring args32;
+    for (int i = 2; i < argc; i++) args32 += (i > 2 ? L" " : L"") + std::wstring(argv[i]);
+    arcade::SetProgram(nullptr, argv[1], args32);   // its path first (GetModuleFileName; helper DLLs), as uwp_main does
     if (arcade::MapProgram32(bytes, img32)) {   // a 32-bit program: through the bridge
         arcade::Setup32ForGame(argv[1]);
         arcade::Run32(img32);

@@ -20,6 +20,8 @@ struct LoadedImage32 {   // a 32-bit program (peload32.cpp): everything below 4 
     uint32_t tlsDir = 0;   // its IMAGE_TLS_DIRECTORY32, 0 if none
     uint32_t exportDir = 0, exportSize = 0;
     std::vector<std::string> missing;
+    bool packed = false;         // its code is unpacked by itself at run time (UPX: Batman's fmodex.dll)
+    bool packedFsDone = false;   // that code's FS accesses moved to GS (FixPackedFs32)
 };
 // maps a 32-bit Windows .exe below 4 GB with its imports bridged to 64-bit; Run32 runs it on this thread
 bool MapProgram32(const std::vector<uint8_t>& file, LoadedImage32& out);
@@ -91,6 +93,9 @@ bool NetFsMount(const std::wstring& exeUrl, const std::wstring& rootUrl, const s
                 std::wstring& exeOut, std::string& error);
 bool NetFsOn();
 bool NetFsReadAll(const std::wstring& path, std::vector<uint8_t>& out);
+std::wstring NetFsLocal(const std::wstring& path);
+// a game's settings file fixed on its way in (arcade_io.cpp): true if the data was changed
+bool FixGameSettings(const std::wstring& file, std::vector<uint8_t>& data);   // a NAS path: its local copy (written by the game) if there is one
 bool NetFsHandle(void* h);
 void NetFsAddRef(void* h);
 uint64_t NetFsSize(void* h);

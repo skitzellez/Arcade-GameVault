@@ -5,7 +5,9 @@
 // the CoreWindow instead (flip model: at least 2 buffers).
 
 #include "peload.h"
+#include <algorithm>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <windows.h>
 #include <d3d11.h>
@@ -79,21 +81,32 @@ static ATOM WINAPI S_RegisterClassExW(const void* c) { return Class(c, true); }
 static ATOM WINAPI S_RegisterClassExA(const void* c) { return Class(c, true); }
 static ATOM WINAPI S_RegisterClassW(const void* c) { return Class(c, false); }
 static ATOM WINAPI S_RegisterClassA(const void* c) { return Class(c, false); }
-static void Made(int w, int h) {
+static void Made(int w, int h, uint32_t param = 0) {
     Log("window made (%dx%d asked): it is the whole screen, %dx%d", w, h, g_width, g_height);
     if (!g_proc32) return;
+    // WM_CREATE now, as Windows sends it inside CreateWindowEx (Cars 2 makes its Direct3D device there; queued, it
+    // came after the game had already used the device). lParam: a 32-bit CREATESTRUCT (lpCreateParams first)
+    if (uint32_t* cs = (uint32_t*)Alloc32(48)) {
+        memset(cs, 0, 48);
+        cs[0] = param;
+        cs[4] = (uint32_t)h, cs[5] = (uint32_t)w;   // cy, cx
+        // WM_NCCREATE first, as Windows sends it (games that keep their object in the window do it there)
+        CallProc(0x0081 /* WM_NCCREATE */, 0, (uint64_t)(uint32_t)(uintptr_t)cs);
+        LRESULT r = CallProc(0x0001 /* WM_CREATE */, 0, (uint64_t)(uint32_t)(uintptr_t)cs);
+        Log("window: the game's WM_CREATE answered %ld", (long)r);
+    }
     Post(WM_SHOWWINDOW, 1, 0);
     Post(WM_ACTIVATEAPP, 1, 0);
     Post(WM_ACTIVATE, WA_ACTIVE, 0);
     Post(WM_SETFOCUS, 0, 0);
     Post(WM_SIZE, SIZE_RESTORED, (uint64_t)(uint32_t)MAKELPARAM(g_width, g_height));
 }
-static HWND WINAPI S_CreateWindowExW(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int w, int h, HWND, HMENU, HINSTANCE, LPVOID) {
-    Made(w, h);
+static HWND WINAPI S_CreateWindowExW(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int w, int h, HWND, HMENU, HINSTANCE, LPVOID p) {
+    Made(w, h, (uint32_t)(uintptr_t)p);
     return kWindow;
 }
-static HWND WINAPI S_CreateWindowExA(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int w, int h, HWND, HMENU, HINSTANCE, LPVOID) {
-    Made(w, h);
+static HWND WINAPI S_CreateWindowExA(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int w, int h, HWND, HMENU, HINSTANCE, LPVOID p) {
+    Made(w, h, (uint32_t)(uintptr_t)p);
     return kWindow;
 }
 // a message into the game's MSG (32-bit: 28 bytes, 64-bit: 48)
@@ -182,8 +195,67 @@ static BOOL WINAPI S_GetCursorPos(LPPOINT p) {
 static BOOL WINAPI S_SetCursorPos(int, int) { return TRUE; }
 static BOOL WINAPI S_ScreenToClient(HWND, LPPOINT) { return TRUE; }
 static BOOL WINAPI S_ClientToScreen(HWND, LPPOINT) { return TRUE; }
-static LONG_PTR WINAPI S_SetWindowLongPtr(HWND, int, LONG_PTR) { return 0; }
-static LONG_PTR WINAPI S_GetWindowLongPtr(HWND, int) { return 0; }
+// the window's own values (12-13; before, every one answered 0): the procedure (GWL_WNDPROC, swapped by libraries
+// that hook it: dxwrapper, overlays), the game's object (GWL_USERDATA: many games keep "this" there and find
+// nothing in their window procedure without it), the style, and the class's extra bytes (index 0 and up)
+static std::mutex g_longLock;
+static std::map<int, LONG_PTR> g_longs;
+static LONG_PTR WINAPI S_SetWindowLongPtr(HWND h, int i, LONG_PTR v) {
+    if (h != kWindow) return 0;
+    const bool p32 = InProgram32();
+    if (i == -4 && p32 && g_proc32) {   // GWL_WNDPROC of a 32-bit game (64-bit games: kept below, as before)
+        LONG_PTR old = (LONG_PTR)g_proc;
+        // a 64-bit library's procedure while a 32-bit game runs (above 4 GB): not the game's, kept out
+        if ((uint64_t)v > 0xFFFFFFFFull) return old;
+        if (!v) return old;
+        g_proc = (uint64_t)v;
+        static int told = 0;
+        if (told++ < 4) Log("window: the procedure swapped 0x%llx -> 0x%llx", (unsigned long long)old, (unsigned long long)v);
+        return old;
+    }
+    if (p32) v = (LONG_PTR)(uint32_t)v;
+    std::lock_guard<std::mutex> lk(g_longLock);
+    auto it = g_longs.find(i);
+    LONG_PTR old = it != g_longs.end() ? it->second : (i == -16 ? (LONG_PTR)0x90000000 : 0);   // WS_POPUP|WS_VISIBLE
+    g_longs[i] = v;
+    return old;
+}
+static LONG_PTR WINAPI S_GetWindowLongPtr(HWND h, int i) {
+    if (h != kWindow) return 0;
+    if (i == -4 && g_proc32 && InProgram32()) return (LONG_PTR)g_proc;
+    std::lock_guard<std::mutex> lk(g_longLock);
+    auto it = g_longs.find(i);
+    if (it != g_longs.end()) return it->second;
+    return i == -16 ? (LONG_PTR)0x90000000 : 0;
+}
+// rectangles (pure arithmetic; a missing one answered 0 and left the game's RECT unfilled) and the work area
+static BOOL WINAPI S_SetRect(LPRECT r, int a, int b, int c, int d) { if (!r) return FALSE; *r = {a, b, c, d}; return TRUE; }
+static BOOL WINAPI S_SetRectEmpty(LPRECT r) { if (!r) return FALSE; *r = {0, 0, 0, 0}; return TRUE; }
+static BOOL WINAPI S_CopyRect(LPRECT d, const RECT* s) { if (!d || !s) return FALSE; *d = *s; return TRUE; }
+static BOOL WINAPI S_IsRectEmpty(const RECT* r) { return !r || r->left >= r->right || r->top >= r->bottom; }
+static BOOL WINAPI S_EqualRect(const RECT* a, const RECT* b) { return a && b && !memcmp(a, b, sizeof(RECT)); }
+static BOOL WINAPI S_OffsetRect(LPRECT r, int x, int y) { if (!r) return FALSE; r->left += x, r->right += x, r->top += y, r->bottom += y; return TRUE; }
+static BOOL WINAPI S_InflateRect(LPRECT r, int x, int y) { if (!r) return FALSE; r->left -= x, r->right += x, r->top -= y, r->bottom += y; return TRUE; }
+static BOOL WINAPI S_IntersectRect(LPRECT d, const RECT* a, const RECT* b) {
+    if (!d || !a || !b) return FALSE;
+    RECT r = {(std::max)(a->left, b->left), (std::max)(a->top, b->top), (std::min)(a->right, b->right), (std::min)(a->bottom, b->bottom)};
+    if (r.left >= r.right || r.top >= r.bottom) { *d = {0, 0, 0, 0}; return FALSE; }
+    *d = r;
+    return TRUE;
+}
+static BOOL WINAPI S_UnionRect(LPRECT d, const RECT* a, const RECT* b) {
+    if (!d || !a || !b) return FALSE;
+    if (S_IsRectEmpty(a)) { *d = *b; return !S_IsRectEmpty(b); }
+    if (S_IsRectEmpty(b)) { *d = *a; return TRUE; }
+    *d = {(std::min)(a->left, b->left), (std::min)(a->top, b->top), (std::max)(a->right, b->right), (std::max)(a->bottom, b->bottom)};
+    return TRUE;
+}
+static BOOL WINAPI S_SystemParametersInfo(UINT a, UINT, PVOID p, UINT) {
+    if (a == 0x0030 && p) *(RECT*)p = {0, 0, g_width, g_height};   // SPI_GETWORKAREA: the whole screen
+    else if (p && (a == 0x0010 || a == 0x003A || a == 0x0034 || a == 0x1002)) *(BOOL*)p = FALSE;   // screen saver, sticky/filter keys flags (BOOL ones)
+    return TRUE;
+}
+static HWND WINAPI S_GetTopWindow(HWND) { return kWindow; }
 static BOOL WINAPI S_IsWindow(HWND h) { return h == kWindow; }
 static BOOL WINAPI S_PostMessage(HWND, UINT m, WPARAM w, LPARAM l) {
     if (g_proc32) Post(m, (uint64_t)(uint32_t)w, (uint64_t)(uint32_t)l);
@@ -314,7 +386,14 @@ static BOOL WINAPI S_EnumDisplayDevicesW(LPCWSTR dev, DWORD i, DISPLAY_DEVICEW* 
 }
 // window procedures are called directly (there are no window messages; a library hooking the window proc calls on)
 typedef LRESULT(CALLBACK* WndProc_t)(HWND, UINT, WPARAM, LPARAM);
-static LRESULT WINAPI S_CallWindowProc(WndProc_t fn, HWND w, UINT m, WPARAM a, LPARAM b) { return fn ? fn(w, m, a, b) : 0; }
+static LRESULT WINAPI S_CallWindowProc(WndProc_t fn, HWND w, UINT m, WPARAM a, LPARAM b) {
+    if (!fn) return 0;
+    if (InProgram32() && (uintptr_t)fn <= 0xFFFFFFFFu) {   // a 32-bit program's procedure (one it swapped out)
+        uint32_t v[4] = {(uint32_t)(uintptr_t)w, m, (uint32_t)a, (uint32_t)b};
+        return (LRESULT)(int32_t)Call32((uint32_t)(uintptr_t)fn, v, 4);
+    }
+    return fn(w, m, a, b);
+}
 static BOOL WINAPI S_IsWindowUnicode(HWND) { return TRUE; }
 static BOOL WINAPI S_IsWindowVisible(HWND h) { return h == kWindow; }
 static BOOL WINAPI S_DestroyCursor(HCURSOR) { return TRUE; }
@@ -473,6 +552,13 @@ static HRESULT MakeCoreSwapChain(IDXGIFactory2* fac, IUnknown* dev, DXGI_SWAP_CH
     d.SampleDesc.Count = 1;   // flip model: no multisampled swap chains
     d.SampleDesc.Quality = 0;
     d.BufferUsage |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    // (testing) env ARCADE_SC_USAGE_MASK: usage bits kept (hex); a back buffer with unordered access (0x400: Batman
+    // asks 0x430) is suspected of keeping the console's splash on the screen
+    {
+        char b[16] = "";
+        if (GetEnvironmentVariableA("ARCADE_SC_USAGE_MASK", b, sizeof b)) d.BufferUsage &= (DXGI_USAGE)strtoul(b, nullptr, 16);
+        else d.BufferUsage &= ~(DXGI_USAGE)DXGI_USAGE_UNORDERED_ACCESS;
+    }
     if (d.BufferCount < 2) d.BufferCount = 2;
     d.Scaling = DXGI_SCALING_STRETCH;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
@@ -528,7 +614,11 @@ static std::wstring g_shotPath;
 void SetShotPath(const std::wstring& path) { g_shotPath = path; }
 static void SaveFrame(IDXGISwapChain* sc) {
     ID3D11Texture2D* back = nullptr;
-    if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back)) || !back) return;
+    HRESULT gb = sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+    if (FAILED(gb) || !back) {
+        Log("frame not saved: GetBuffer 0x%08lx", (unsigned long)gb);
+        return;
+    }
     D3D11_TEXTURE2D_DESC d;
     back->GetDesc(&d);
     ID3D11Device* dev = nullptr;
@@ -540,11 +630,17 @@ static void SaveFrame(IDXGISwapChain* sc) {
     d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     d.MiscFlags = 0;
     ID3D11Texture2D* stage = nullptr;
-    if (SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &stage))) {
+    HRESULT ct = dev->CreateTexture2D(&d, nullptr, &stage);
+    if (FAILED(ct)) Log("frame not saved: staging copy 0x%08lx (%ux%u format %d, samples %u)", (unsigned long)ct, d.Width, d.Height,
+                        (int)d.Format, d.SampleDesc.Count);
+    if (SUCCEEDED(ct)) {
         ctx->CopyResource(stage, back);
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
+        HRESULT mh = ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m);
+        if (FAILED(mh)) Log("frame not saved: map 0x%08lx", (unsigned long)mh);
+        if (SUCCEEDED(mh)) {
             HANDLE f = CreateFile2FromAppW(g_shotPath.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+            if (f == INVALID_HANDLE_VALUE) Log("frame not saved: file error %lu", GetLastError());
             if (f != INVALID_HANDLE_VALUE) {
                 bool rgba = d.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
                 uint32_t w = d.Width, h = d.Height, row = w * 4, size = 54 + row * h;
@@ -584,12 +680,46 @@ static Present_t g_present = nullptr;
 static std::atomic<uint64_t> g_frames{0};
 static HRESULT STDMETHODCALLTYPE H_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     uint64_t n = ++g_frames;
-    if (n == 600 && !g_shotPath.empty()) SaveFrame(sc);
+    // frame 600, and the first 10 (a game that stops at an error screen: its last picture; the console screenshot
+    // fails while our swap chain is up)
+    // (testing) env ARCADE_SHOT_EVERY=N: also every N frames (the console's own screenshot fails in some games)
+    static const unsigned every = [] {
+        char b[16] = "";
+        return GetEnvironmentVariableA("ARCADE_SHOT_EVERY", b, sizeof b) ? (unsigned)strtoul(b, nullptr, 10) : 0u;
+    }();
+    if ((n == 600 || n <= 10 || (every && n % every == 0)) && !g_shotPath.empty()) SaveFrame(sc);
     HRESULT hr = g_present(sc, sync, flags);
     if (n <= 3 || n % 120 == 0) Log("frames shown: %llu (last Present 0x%08lx)", (unsigned long long)n, (unsigned long)hr);
+    if (n == 3 || n == 600) {   // what the screen gets: the swap chain as it is now, and where it goes
+        IDXGISwapChain1* s1 = nullptr;
+        DXGI_SWAP_CHAIN_DESC1 d = {};
+        IUnknown* cw = nullptr;
+        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), (void**)&s1)) && s1) {
+            s1->GetDesc1(&d);
+            s1->GetCoreWindow(__uuidof(IUnknown), (void**)&cw);
+            s1->Release();
+        }
+        Log("screen swap chain at frame %llu: %ux%u format %d, %u buffers, usage 0x%x, flags 0x%x, sync %u present flags 0x%x, "
+            "window %s",
+            (unsigned long long)n, d.Width, d.Height, (int)d.Format, d.BufferCount, (unsigned)d.BufferUsage, d.Flags, sync, flags,
+            cw ? "ours" : "none");
+        if (cw) cw->Release();
+    }
     return hr;
 }
 
+// ResizeBuffers (slot 13): a flip-model swap chain takes no _SRGB format (as at its making); logged
+typedef HRESULT(STDMETHODCALLTYPE* ResizeBuffers_t)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+static ResizeBuffers_t g_resize = nullptr;
+static HRESULT STDMETHODCALLTYPE H_ResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
+    if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) f = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) f = DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (count == 1) count = 2;
+    fl &= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    HRESULT hr = g_resize(sc, count, w, h, f, fl);
+    Log("swap chain resized: %u buffers %ux%u format %d -> 0x%08lx", count, w, h, (int)f, (unsigned long)hr);
+    return hr;
+}
 static bool PatchSlot(void** vtbl, int slot, void* fn) {
     ULONG old;
     if (!VirtualProtectFromApp(&vtbl[slot], sizeof(void*), PAGE_READWRITE, &old)) {
@@ -606,8 +736,10 @@ static void HookSwapChain(IDXGISwapChain1* sc) {
     if (vtbl == done) return;
     done = vtbl;
     g_present = (Present_t)vtbl[8];
+    g_resize = (ResizeBuffers_t)vtbl[13];
     bool ok = PatchSlot(vtbl, 10, (void*)H_SetFullscreenState) & PatchSlot(vtbl, 11, (void*)H_GetFullscreenState) &
-              PatchSlot(vtbl, 14, (void*)H_ResizeTarget) & PatchSlot(vtbl, 8, (void*)H_Present);
+              PatchSlot(vtbl, 14, (void*)H_ResizeTarget) & PatchSlot(vtbl, 8, (void*)H_Present) &
+              PatchSlot(vtbl, 13, (void*)H_ResizeBuffers);
     Log("swap chain full screen calls %s", ok ? "answered by us" : "NOT hooked");
 }
 void InstallDxgiHooks() {
@@ -686,6 +818,12 @@ static const WinShim kWin[] = {
     {"SetWindowLongPtrW", (void*)S_SetWindowLongPtr}, {"SetWindowLongPtrA", (void*)S_SetWindowLongPtr},
     {"GetWindowLongPtrW", (void*)S_GetWindowLongPtr}, {"GetWindowLongPtrA", (void*)S_GetWindowLongPtr},
     {"SetWindowLongW", (void*)S_SetWindowLongPtr}, {"GetWindowLongW", (void*)S_GetWindowLongPtr},
+    {"SetWindowLongA", (void*)S_SetWindowLongPtr}, {"GetWindowLongA", (void*)S_GetWindowLongPtr},
+    {"SetRect", (void*)S_SetRect}, {"SetRectEmpty", (void*)S_SetRectEmpty}, {"CopyRect", (void*)S_CopyRect},
+    {"IsRectEmpty", (void*)S_IsRectEmpty}, {"EqualRect", (void*)S_EqualRect}, {"OffsetRect", (void*)S_OffsetRect},
+    {"InflateRect", (void*)S_InflateRect}, {"IntersectRect", (void*)S_IntersectRect}, {"UnionRect", (void*)S_UnionRect},
+    {"SystemParametersInfoA", (void*)S_SystemParametersInfo}, {"SystemParametersInfoW", (void*)S_SystemParametersInfo},
+    {"GetTopWindow", (void*)S_GetTopWindow},
     {"IsWindow", (void*)S_IsWindow}, {"PostMessageW", (void*)S_PostMessage}, {"PostMessageA", (void*)S_PostMessage},
     {"PostQuitMessage", (void*)S_PostQuitMessage}, {"GetDC", (void*)S_GetDC}, {"ReleaseDC", (void*)S_ReleaseDC},
     {"IsIconic", (void*)S_IsIconic}, {"GetKeyState", (void*)S_GetKeyState}, {"GetAsyncKeyState", (void*)S_GetKeyState},

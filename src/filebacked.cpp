@@ -259,6 +259,8 @@ bool BigLazyRead(void* h, void* buf, unsigned long n, unsigned long* done, void*
 bool BigRead(void* h, void* buf, unsigned long n, unsigned long* done, void* ovp) {
     LPOVERLAPPED ov = (LPOVERLAPPED)ovp;
     if (!FileBackedOn() || n < kBigMin) return false;
+    static const bool noMap = GetEnvironmentVariableA("ARCADE_NO_BIGMAP", nullptr, 0) > 0;   // (testing: lazy reads only)
+    if (noMap) return false;
     std::lock_guard<std::mutex> l(g_bigLock);
     Big* b = FindBig(buf);
     if (!b || b->base != buf || b->state != BigState::Reserved || ((size_t)n + 0xFFF) / 0x1000 < (b->size + 0xFFF) / 0x1000)

@@ -104,6 +104,9 @@ static uint64_t B_Unhandled32(uint64_t rec) {
 }
 
 static uint64_t B_RaiseException(uint64_t code, uint64_t flags, uint64_t nargs, uint64_t args) {
+    // 0x406D1388 names a thread for a debugger; without one the program's own __except takes it and goes on, which
+    // is what skipping it does (Batman's dispatch of it ended the program)
+    if ((uint32_t)code == 0x406D1388) return 0;
     State* st = St();
     uint32_t esp = st->esp32, eip = ((uint32_t*)(uintptr_t)esp)[0];
     uint32_t back = esp + 4 + 16;   // the caller's stack after RaiseException (stdcall, 4 arguments)

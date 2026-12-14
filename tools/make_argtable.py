@@ -10,7 +10,8 @@ from pathlib import Path
 
 SDK = Path(r"C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x86")
 LIBS = ["kernel32.Lib", "User32.Lib", "Gdi32.Lib", "WinMM.Lib", "AdvAPI32.Lib", "Ole32.Lib", "shell32.lib",
-        "Version.Lib", "WS2_32.Lib", "dsound.lib", "dinput8.lib", "d3d9.lib", "Xinput9_1_0.lib"]
+        "Version.Lib", "WS2_32.Lib", "dsound.lib", "dinput8.lib", "d3d9.lib", "Xinput9_1_0.lib",
+        "Msacm32.Lib"]   # (msacm32: sound conversion, Batman's FMOD looks it up)
 
 
 def short_imports(data):

@@ -191,6 +191,39 @@ static uint64_t W_gethostbyname(uint64_t name) {   // a 32-bit hostent (pointers
     h[3] = base + 64;
     return base;
 }
+// gethostbyaddr: a 32-bit hostent for the address itself, named "localhost" for 127.x (Batman's dongle library asks
+// for its own address; the call was missing and it jumped to address 0)
+static uint64_t W_gethostbyaddr(uint64_t addr, uint64_t len, uint64_t type) {
+    static uint8_t* block = nullptr;
+    if (!block) block = (uint8_t*)Alloc32(1024);
+    if (!(uint32_t)addr || (uint32_t)len < 4 || (uint32_t)type != AF_INET) {
+        WSASetLastError(WSAHOST_NOT_FOUND);
+        return 0;
+    }
+    memset(block, 0, 1024);
+    uint32_t base = (uint32_t)(uintptr_t)block, a = *(const uint32_t*)P(addr);
+    char* text = (char*)block + 512;
+    if ((a & 0xFF) == 127) strcpy_s(text, 256, "localhost");
+    else {
+        in_addr in;
+        in.S_un.S_addr = a;
+        inet_ntop(AF_INET, &in, text, 256);
+    }
+    uint32_t* h = (uint32_t*)block;
+    h[0] = base + 512;
+    h[1] = base + 48;
+    *(uint16_t*)(block + 8) = AF_INET;
+    *(uint16_t*)(block + 10) = 4;
+    h[3] = base + 64;
+    ((uint32_t*)(block + 64))[0] = base + 256;
+    ((uint32_t*)(block + 256))[0] = a;
+    return base;
+}
+// getservbyname: no services file on the console; "not found" (callers then use their default port)
+static uint64_t W_getservbyname(uint64_t, uint64_t) {
+    WSASetLastError(WSANO_DATA);
+    return 0;
+}
 static uint64_t W_WSAIoctl(uint64_t s, uint64_t code, uint64_t in, uint64_t inLen, uint64_t out, uint64_t outLen, uint64_t ret,
                            uint64_t ov, uint64_t cr) {
     if ((uint32_t)ov || (uint32_t)cr) {   // overlapped: not for 32-bit structures here
@@ -199,6 +232,18 @@ static uint64_t W_WSAIoctl(uint64_t s, uint64_t code, uint64_t in, uint64_t inLe
     }
     return (uint32_t)WSAIoctl(S(s), (DWORD)code, P(in), (DWORD)inLen, P(out), (DWORD)outLen, (LPDWORD)P(ret), nullptr, nullptr);
 }
+
+// Winsock 1's message-window and "blocking hook" calls: not here (fail, as for a stack without them); FMOD's packed
+// start looks them up by number and gives up if one is missing
+static uint64_t W_FailSocketError(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+    WSASetLastError(WSAEOPNOTSUPP);
+    return 0xFFFFFFFFull;   // SOCKET_ERROR
+}
+static uint64_t W_FailNull(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+    WSASetLastError(WSAEOPNOTSUPP);
+    return 0;
+}
+static uint64_t W_Zero(uint64_t, uint64_t) { return 0; }
 
 struct WsFn {
     const char* name;
@@ -214,11 +259,19 @@ static const WsFn kWs[] = {
     {"listen", 13, 2, (void*)W_listen}, {"ntohl", 14, 1, (void*)W_htonl}, {"ntohs", 15, 1, (void*)W_htons},
     {"recv", 16, 4, (void*)W_recv}, {"recvfrom", 17, 6, (void*)W_recvfrom}, {"select", 18, 5, (void*)W_select},
     {"send", 19, 4, (void*)W_send}, {"sendto", 20, 6, (void*)W_sendto}, {"setsockopt", 21, 5, (void*)W_setsockopt},
-    {"shutdown", 22, 2, (void*)W_shutdown}, {"socket", 23, 3, (void*)W_socket}, {"gethostbyname", 52, 1, (void*)W_gethostbyname},
+    {"shutdown", 22, 2, (void*)W_shutdown}, {"socket", 23, 3, (void*)W_socket}, {"gethostbyname", 52, 1, (void*)W_gethostbyname}, {"gethostbyaddr", 51, 3, (void*)W_gethostbyaddr}, {"getservbyname", 55, 2, (void*)W_getservbyname},
     {"gethostname", 57, 2, (void*)W_gethostname}, {"WSAGetLastError", 111, 0, (void*)W_WSAGetLastError},
     {"WSASetLastError", 112, 1, (void*)W_WSASetLastError}, {"WSAStartup", 115, 2, (void*)W_WSAStartup},
     {"WSACleanup", 116, 0, (void*)W_WSACleanup}, {"__WSAFDIsSet", 151, 2, (void*)W_WSAFDIsSet},
     {"WSASocketA", 0, 6, (void*)W_WSASocketA}, {"WSAIoctl", 0, 9, (void*)W_WSAIoctl},
+    {"getprotobyname", 53, 1, (void*)W_FailNull}, {"getprotobynumber", 54, 1, (void*)W_FailNull},
+    {"getservbyport", 56, 2, (void*)W_FailNull}, {"WSAAsyncSelect", 101, 4, (void*)W_FailSocketError},
+    {"WSAAsyncGetHostByAddr", 102, 7, (void*)W_FailNull}, {"WSAAsyncGetHostByName", 103, 5, (void*)W_FailNull},
+    {"WSAAsyncGetProtoByNumber", 104, 5, (void*)W_FailNull}, {"WSAAsyncGetProtoByName", 105, 5, (void*)W_FailNull},
+    {"WSAAsyncGetServByPort", 106, 6, (void*)W_FailNull}, {"WSAAsyncGetServByName", 107, 6, (void*)W_FailNull},
+    {"WSACancelAsyncRequest", 108, 1, (void*)W_FailSocketError}, {"WSASetBlockingHook", 109, 1, (void*)W_Zero},
+    {"WSAUnhookBlockingHook", 110, 0, (void*)W_Zero}, {"WSACancelBlockingCall", 113, 0, (void*)W_FailSocketError},
+    {"WSAIsBlocking", 114, 0, (void*)W_Zero},
 };
 void* FindWinsock32(const char* dll, const char* func, int& args) {
     if (_stricmp(dll, "ws2_32.dll") && _stricmp(dll, "wsock32.dll")) return nullptr;

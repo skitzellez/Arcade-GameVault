@@ -422,8 +422,39 @@ static VkVoid_t WINAPI S_vkGetInstanceProcAddr(void* instance, const char* name)
 HRESULT WINAPI S_DirectInput8Create(HINSTANCE, DWORD, REFIID, void**, void*);   // dinput.cpp
 
 // winmm: the game clock (a missing-function stub answering 0 stops time)
-static DWORD WINAPI S_timeGetTime() { return (DWORD)GetTickCount64(); }
-static UINT WINAPI S_timePeriod(UINT) { return 0; }   // TIMERR_NOERROR
+// timeGetTime: milliseconds to the millisecond, as winmm gives after timeBeginPeriod(1) (GetTickCount moves in 15.6 ms
+// steps: a game waiting until 16 ms have passed waited 31, Contra Evolution ran at 32 fps); from the system's start
+static DWORD WINAPI S_timeGetTime() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return q; }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (DWORD)((uint64_t)(c.QuadPart / f.QuadPart) * 1000 + (uint64_t)(c.QuadPart % f.QuadPart) * 1000 / (uint64_t)f.QuadPart);
+}
+// timeBeginPeriod: the timer resolution really asked for (NtSetTimerResolution; winmm's is not there for apps); games
+// pace frames with Sleep(1), which lasts a whole 15.6 ms tick at the default resolution (Contra Evolution: 30 fps)
+static double SleepOneMs() {
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    for (int i = 0; i < 8; i++) Sleep(1);
+    QueryPerformanceCounter(&b);
+    return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart / 8.0;
+}
+static UINT SetResolution(UINT ms, bool on) {
+    typedef LONG(NTAPI * set_t)(ULONG, BOOLEAN, PULONG);
+    static set_t set = (set_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetTimerResolution");
+    if (!set || !ms) return 0;
+    static int told = 0;
+    double before = told < 2 ? SleepOneMs() : 0;
+    ULONG now = 0;
+    LONG st = set(ms * 10000, on ? TRUE : FALSE, &now);
+    if (told++ < 2)
+        Log("timer resolution %u ms %s: status 0x%lx, now %.2f ms; Sleep(1) took %.2f ms, now %.2f ms", ms, on ? "asked" : "ended",
+            (unsigned long)st, now / 10000.0, before, SleepOneMs());
+    return 0;   // TIMERR_NOERROR
+}
+static UINT WINAPI S_timeBeginPeriod(UINT ms) { return SetResolution(ms, true); }
+static UINT WINAPI S_timeEndPeriod(UINT ms) { return SetResolution(ms, false); }
 // shell32: special folders (Documents, AppData) -> a "UserData" folder beside the program, made on first use
 static std::wstring UserDataFolder() {
     std::wstring d = g_path.substr(0, g_path.find_last_of(L"\\/") + 1) + L"UserData";
@@ -502,8 +533,8 @@ static const Shim kShims[] = {
     {"kernel32.dll", "FreeLibrary", (void*)S_FreeLibrary},
     {"kernel32.dll", "GetProcAddress", (void*)S_GetProcAddress},
     {"shcore.dll", "SetProcessDpiAwareness", (void*)S_SetProcessDpiAwareness},
-    {"winmm.dll", "timeGetTime", (void*)S_timeGetTime}, {"winmm.dll", "timeBeginPeriod", (void*)S_timePeriod},
-    {"winmm.dll", "timeEndPeriod", (void*)S_timePeriod}, {"shell32.dll", "SHGetFolderPathW", (void*)S_SHGetFolderPathW},
+    {"winmm.dll", "timeGetTime", (void*)S_timeGetTime}, {"winmm.dll", "timeBeginPeriod", (void*)S_timeBeginPeriod},
+    {"winmm.dll", "timeEndPeriod", (void*)S_timeEndPeriod}, {"shell32.dll", "SHGetFolderPathW", (void*)S_SHGetFolderPathW},
     {"shell32.dll", "SHGetFolderPathA", (void*)S_SHGetFolderPathA}, {"ole32.dll", "CoInitialize", (void*)S_CoInitialize},
     {"shcore.dll", "GetDpiForMonitor", (void*)S_GetDpiForMonitor},
     {"user32.dll", "SetProcessDPIAware", (void*)S_SetProcessDPIAware},

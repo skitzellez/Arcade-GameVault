@@ -11,11 +11,14 @@
 
 #include "peload.h"
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <string>
+#include <map>
+#include <mutex>
 #include <vector>
 
 namespace arcade {
@@ -65,6 +68,9 @@ static const Profile kProfiles[] = {
     {L"SILVER_AMP_R_ROM.exe", "Caladrius AC", "mxjvs", false, "SEGA ENTERPRISES,LTD.;I/O BD JVS;837-14572;Ver1.00;2005/10", 0x30, 0x10,
      0x13, 0x18, false, false, 0, false, 0, 0, false, L"CaladriusAC", false, false, false, true},
     // Ford Racing Full Blown (Sega Europa-R, 2006): USB HID board, patched in europa.cpp (OpenParrot)
+    // Cars 2 (Raw Thrills, 2013): RIO board through libusb0 (x86dll/libusb0_rio.cpp); its log and files on its D: drive
+    {L"sdaemon.exe", "Cars 2", nullptr, false, nullptr, 0, 0, 0, 0, false, false, 0xe0444e25, false, 0, 0, false, nullptr,
+     false, false, true},
     {L"fordracing.exe", "Ford Racing Full Blown", nullptr, false, nullptr, 0, 0, 0, 0, false, false, 0, false, 0, 0, false, L"FR"},
 };
 static uint32_t Crc32File(const std::wstring& path) {
@@ -182,11 +188,43 @@ static bool NesicaCountdown(const char* in, std::string& out) {
 }
 bool RedirectCabinetPath(const char* in, std::string& out) {
     if (in && NesicaCountdown(in, out)) return true;
-    if (!g_profile || !g_profile->driveD || !in || g_gameDirA.empty()) return false;
-    if (!((in[0] == 'd' || in[0] == 'D' || in[0] == 'e' || in[0] == 'E') && in[1] == ':' && (in[2] == '\\' || in[2] == '/'))) return false;
-    out = g_gameDirA + (in + 3);
-    static int told = 0;
-    if (told++ < 5) Log("cabinet drive: %s -> %s", in, out.c_str());
+    if (!in || g_gameDirA.empty()) return false;
+    if (!(((in[0] | 0x20) >= 'a' && (in[0] | 0x20) <= 'z') && in[1] == ':' && (in[2] == '\\' || in[2] == '/'))) return false;
+    char drive = (char)(in[0] | 0x20);
+    if (g_profile && g_profile->driveD && (drive == 'd' || drive == 'e')) {
+        out = g_gameDirA + (in + 3);
+        static int told = 0;
+        if (told++ < 5) Log("cabinet drive: %s -> %s", in, out.c_str());
+        return true;
+    }
+    // any game: a cabinet's own drives (Konami bookkeeping in e:/KSHG and f:/KSHG, settings on d:\, ...) are not
+    // the console's. A path on a drive other than C:, the package's (Q:) and the game's own, whose first folder is
+    // not there for real, goes to the game's folder (the NAS overlay keeps what it writes)
+    if (drive == 'c' || drive == 'q' || ((g_gameDirA[0] | 0x20) == drive && g_gameDirA[1] == ':')) return false;
+    std::string rest = in + 3;
+    size_t cut = rest.find_first_of("\\/");
+    std::string top = rest.substr(0, cut);
+    if (top.empty() || top == "." || top == "..") return false;
+    static std::mutex lock;
+    static std::map<std::string, bool> real;   // "e:top" -> there for real
+    std::string key = std::string(1, drive) + ":" + top;
+    bool isReal;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        auto it = real.find(key);
+        if (it == real.end()) {
+            std::wstring w;
+            w += (wchar_t)in[0];
+            w += L":\\";
+            for (char c : top) w += (wchar_t)(unsigned char)c;
+            WIN32_FILE_ATTRIBUTE_DATA fa;
+            it = real.emplace(key, GetFileAttributesExFromAppW(w.c_str(), GetFileExInfoStandard, &fa) != 0).first;
+            if (!it->second) Log("cabinet drive %c: (%s not on the console): kept in the game's folder", in[0], top.c_str());
+        }
+        isReal = it->second;
+    }
+    if (isReal) return false;
+    out = g_gameDirA + rest;
     return true;
 }
 void ChooseProfile(const std::wstring& exePath) {
@@ -306,6 +344,72 @@ PadIn CurrentPad() {
     PadState s = Pad();
     return PadIn{s.buttons, s.lt, s.rt, s.lx, s.ly, s.rx, s.ry, false};
 }
+enum : uint16_t { kUp = 1, kDown = 2, kLeft = 4, kRight = 8, kStart = 0x10, kBack = 0x20, kLThumb = 0x40, kRThumb = 0x80,
+                  kLB = 0x100, kRB = 0x200, kA = 0x1000, kB = 0x2000, kX = 0x4000, kY = 0x8000 };
+// (testing) env ARCADE_PAD_SCRIPT: inputs pressed at set times, on top of the real pad, so a game can be tested with
+// nobody at it: "SECONDS:name=value;..." from the first pad read, each staying until changed. Names: lt rt (0-255),
+// lx ly rx ry (-32768..32767), and the buttons a b x y lb rb start back up down left right (0/1).
+// Example: "25:rt=255;28:rt=0;40:lx=-20000;43:lx=0"
+static void PadScript(PadState& p) {
+    struct Step {
+        double at;
+        std::string name;
+        int value;
+    };
+    static std::vector<Step> steps;
+    static bool ready = false, any = false;
+    static ULONGLONG t0 = 0;
+    static PadState held = {};
+    static std::vector<std::string> set;   // names the script has set (they replace the real pad's)
+    static std::mutex lock;
+    std::lock_guard<std::mutex> l(lock);
+    if (!ready) {
+        ready = true;
+        char buf[2048] = "";
+        if (!GetEnvironmentVariableA("ARCADE_PAD_SCRIPT", buf, sizeof buf)) return;
+        for (char* tok = strtok(buf, ";"); tok; tok = strtok(nullptr, ";")) {
+            double at = 0;
+            char name[16] = "";
+            int v = 0;
+            if (sscanf_s(tok, "%lf:%15[a-z]=%d", &at, name, (unsigned)sizeof name, &v) == 3) steps.push_back({at, name, v});
+        }
+        any = !steps.empty();
+        t0 = GetTickCount64();
+        Log("pad script: %zu steps (ARCADE_PAD_SCRIPT)", steps.size());
+    }
+    if (!any) return;
+    double now = (GetTickCount64() - t0) / 1000.0;
+    static size_t next = 0;
+    static const struct {
+        const char* n;
+        uint16_t bit;
+    } kBits[] = {{"a", kA}, {"b", kB}, {"x", kX}, {"y", kY}, {"lb", kLB}, {"rb", kRB}, {"start", kStart}, {"back", kBack},
+                 {"up", kUp}, {"down", kDown}, {"left", kLeft}, {"right", kRight}};
+    while (next < steps.size() && steps[next].at <= now) {
+        const Step& st = steps[next++];
+        const std::string& n = st.name;
+        if (n == "lt") held.lt = (uint8_t)st.value;
+        else if (n == "rt") held.rt = (uint8_t)st.value;
+        else if (n == "lx") held.lx = (int16_t)st.value;
+        else if (n == "ly") held.ly = (int16_t)st.value;
+        else if (n == "rx") held.rx = (int16_t)st.value;
+        else if (n == "ry") held.ry = (int16_t)st.value;
+        for (auto& b : kBits)
+            if (n == b.n) held.buttons = st.value ? (held.buttons | b.bit) : (held.buttons & ~b.bit);
+        if (std::find(set.begin(), set.end(), n) == set.end()) set.push_back(n);
+        Log("pad script: %.1f s %s=%d", now, n.c_str(), st.value);
+    }
+    for (const std::string& n : set) {
+        if (n == "lt") p.lt = held.lt;
+        else if (n == "rt") p.rt = held.rt;
+        else if (n == "lx") p.lx = held.lx;
+        else if (n == "ly") p.ly = held.ly;
+        else if (n == "rx") p.rx = held.rx;
+        else if (n == "ry") p.ry = held.ry;
+        for (auto& b : kBits)
+            if (n == b.n) p.buttons = (p.buttons & ~b.bit) | (held.buttons & b.bit);
+    }
+}
 static PadState Pad() {
     struct {
         DWORD packet;
@@ -313,14 +417,14 @@ static PadState Pad() {
     } st = {};
     if (g_padReader) {
         if (!g_padReader(0, &st)) memset(&st, 0, sizeof st);
-        return st.g;
+    } else {
+        XGetRaw_t get = RealXInputGetState();
+        if (!get || get(0, &st) != ERROR_SUCCESS) memset(&st, 0, sizeof st);
     }
-    XGetRaw_t get = RealXInputGetState();
-    if (!get || get(0, &st) != ERROR_SUCCESS) memset(&st, 0, sizeof st);
+    PadScript(st.g);
     return st.g;
 }
-enum : uint16_t { kUp = 1, kDown = 2, kLeft = 4, kRight = 8, kStart = 0x10, kBack = 0x20, kLThumb = 0x40, kRThumb = 0x80,
-                  kLB = 0x100, kRB = 0x200, kA = 0x1000, kB = 0x2000, kX = 0x4000, kY = 0x8000 };
+
 static uint8_t Stick8(int16_t v, bool flip) {   // -32768..32767 -> 0..255, centre 0x80
     int x = ((int)v + 32768) >> 8;
     return (uint8_t)(flip ? 255 - x : x);
@@ -717,16 +821,14 @@ static const PatchedFile kPatchedFiles[] = {
      {{0xD4CD7, "02", "00"}, {0xD4CF2, "27", "28"}, {0xD5B56, "00005c450080f744", "0000a04400003444"}, {0, nullptr, nullptr}}},
 };
 static std::wstring PatchedCopy(const std::wstring& path) {
-#if !(defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP)
-    (void)path;
-    return L"";   // (the PC test build: the game's own files)
-#else
+    {   // (the PC test build has no ARCADE_LOCAL unless set by hand: the game's own files then)
     size_t k = path.find_last_of(L"\\/");
     std::wstring file = path.substr(k == std::wstring::npos ? 0 : k + 1);
     for (const PatchedFile& pf : kPatchedFiles) {
         if (_wcsicmp(pf.exe, g_exeName.c_str()) || _wcsicmp(pf.file, file.c_str())) continue;
         wchar_t local[MAX_PATH] = L"";
         if (!GetEnvironmentVariableW(L"ARCADE_LOCAL", local, MAX_PATH)) return L"";
+        if (GetEnvironmentVariableW(L"ARCADE_NO_PATCH", nullptr, 0)) return L"";   // (testing: the game's own file)
         std::wstring dir = std::wstring(local) + L"\\patched", out = dir + L"\\" + file;
         WIN32_FILE_ATTRIBUTE_DATA ad;
         if (GetFileAttributesExFromAppW(out.c_str(), GetFileExInfoStandard, &ad) && ad.nFileSizeLow == (DWORD)pf.size) return out;
@@ -777,10 +879,54 @@ static std::wstring PatchedCopy(const std::wstring& path) {
         Log("%s: patched copy of %ls made (%s)", pf.why, file.c_str(), put == data.size() ? "ok" : "FAILED");
         return put == data.size() ? out : L"";
     }
+    }
     return L"";
-#endif
 }
 std::wstring PatchedFileFor(const std::wstring& path) { return PatchedCopy(path); }
+
+// --- settings files fixed when the game reads them (its own copy in the overlay; the share's stays as it is) ---------
+// Raw Thrills / Specular games (Batman: sdaemon.exe) keep RuntimeData\LocalSettings.txt: "key=value" lines, a "; "
+// before the ones still at their default, and last "checksum=0x%08x", the sum of every byte from '!' to '~' above it
+// (sdaemon.exe+0x1b1a70; a file whose sum is off is thrown away for the defaults). With the wheel, gas, brake and
+// throttle "NeedToCalibrate2" the game stops at "Calibration required" in its operator menu before it plays. Our pad
+// is calibrated already (centre and full travel, the ranges the defaults hold), so those are set as done.
+static uint32_t RawThrillsSum(const std::string& t) {
+    uint32_t n = 0;
+    for (unsigned char c : t)
+        if (c >= 0x21 && c <= 0x7E) n += c;
+    return n;
+}
+bool FixGameSettings(const std::wstring& file, std::vector<uint8_t>& data) {
+    if (_wcsicmp(file.c_str(), L"LocalSettings.txt")) return false;
+    std::string t(data.begin(), data.end());
+    size_t cs = t.rfind("checksum=0x");
+    if (cs == std::string::npos || t.find("NeedToCalibrate2=true") == std::string::npos) return false;
+    if (RawThrillsSum(t.substr(0, cs)) != strtoul(t.c_str() + cs + 11, nullptr, 16)) return false;   // not that format
+    std::string body = t.substr(0, cs), out;
+    int fixed = 0;
+    size_t at = 0;
+    while (at < body.size()) {
+        size_t e = body.find('\n', at);
+        std::string line = body.substr(at, e == std::string::npos ? std::string::npos : e + 1 - at);
+        at = e == std::string::npos ? body.size() : e + 1;
+        std::string key = line.compare(0, 2, "; ") ? line : line.substr(2);
+        if (!key.compare(0, 12, "Calibration.")) {
+            size_t need = key.find(".NeedToCalibrate2=true");
+            if (need != std::string::npos) key.replace(need, 22, ".NeedToCalibrate2=false"), fixed++;
+            bool range = key.find(".Min=") != std::string::npos || key.find(".Max=") != std::string::npos ||
+                         key.find(".DeadMin=") != std::string::npos || key.find(".DeadMax=") != std::string::npos;
+            if (need != std::string::npos || range) line = key;   // set (no "; "): kept as the game's own value
+        }
+        out += line;
+    }
+    if (!fixed) return false;
+    char tail[32];
+    sprintf_s(tail, "checksum=0x%08x\r\n", RawThrillsSum(out));
+    out += tail;
+    data.assign(out.begin(), out.end());
+    Log("settings: %ls: %d controls marked calibrated (our pad needs none), checksum made again", file.c_str(), fixed);
+    return true;
+}
 static HANDLE WINAPI S_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD fl, HANDLE t) {
     if (name) {
         char a[64] = "";

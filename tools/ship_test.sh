@@ -12,7 +12,7 @@ for round in 1 2 3; do
   tail -1 out/build_xbox.log | grep -q XBOX_BUILD_OK || { grep "error" out/build_xbox.log | head -5; exit 1; }
   timeout 30 python -I $XB stop >/dev/null 2>&1
   r=$(timeout 300 python -I $XB install "$PWD/dist/ArcadeLoader_x64.appx" | tail -1); echo "$r"
-  echo "$r" | grep -q UserMgr1 && exit 0
+  echo "$r" | grep -q "_0.1.0.${n}_.*UserMgr[01]" && exit 0
   timeout 60 python -I $XB launch >/dev/null 2>&1; sleep 15; timeout 30 python -I $XB stop >/dev/null 2>&1; sleep 3
 done
 exit 1

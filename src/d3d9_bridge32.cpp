@@ -398,6 +398,13 @@ static uint64_t Call32Method(int k, int m, const uint64_t* a) {
         case 'P':
             if ((uint32_t)v && npp < 2) {
                 pp64[npp] = To64(*(PP32*)(uintptr_t)(uint32_t)v);
+                {
+                    static int told = 0;
+                    const PP64& q = pp64[npp];
+                    if (told++ < 6)
+                        Log("32-bit D3D9: screen %ux%u format %u, %u back buffers, swap %u, windowed %u, refresh %u Hz, interval 0x%x",
+                            q.w, q.h, q.format, q.count, q.swap, q.windowed, q.refresh, q.interval);
+                }
                 ppOf[i] = npp;
                 o = (uint64_t)&pp64[npp++];
             } else {

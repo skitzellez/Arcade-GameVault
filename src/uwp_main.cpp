@@ -104,6 +104,9 @@ void RunOne(const std::wstring& dir, const std::wstring& file, const std::wstrin
     arcade::AddDllFolder64(g_pkg + L"\\x64");
     {
         auto* img32 = new arcade::LoadedImage32;   // a 32-bit program: through the 32-bit bridge, on this thread
+        // its path first: its DLLs are loaded while it is mapped, and the package's helper DLLs for this game
+        // (x86\games\<program name>) are found by that name (was set after: no game ever got its helper)
+        arcade::SetProgram(nullptr, path, args);
         if (arcade::MapProgram32(bytes, *img32)) {
             arcade::SetProgram(nullptr, path, args);   // its path and command line (GetModuleFileName, GetCommandLine)
             arcade::Setup32ForGame(path);
@@ -225,6 +228,23 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         {   // Direct3D 12 (Dozen, under DXVK) needs app type Game on an Xbox; an App gets about 1 GB
             uint64_t limit = Windows::System::MemoryManager::AppMemoryUsageLimit();
             arcade::Log("memory limit %llu MB (%s)", (unsigned long long)(limit >> 20), limit >= (2048ull << 20) ? "Game" : "App");
+            {   // (testing) env.txt in LocalState: NAME=VALUE lines set for this run (feature switches)
+                auto env = ReadAll(local + L"\\env.txt");
+                std::string all(env.begin(), env.end()), line;
+                for (size_t i = 0; i <= all.size(); i++) {
+                    if (i < all.size() && all[i] != '\n' && all[i] != '\r') {
+                        line += all[i];
+                        continue;
+                    }
+                    size_t eq = line.find('=');
+                    if (eq != std::string::npos && eq && line[0] != '#') {
+                        _putenv_s(line.substr(0, eq).c_str(), line.substr(eq + 1).c_str());
+                        arcade::Log("env.txt: %s", line.c_str());
+                    }
+                    line.clear();
+                }
+            }
+            if (getenv("ARCADE_TRACE")) arcade::SetTrace(true);   // (testing) each import's first calls logged
             // (testing) memtally.txt in LocalState: memory counted by module, logged every 10 s
             if (!ReadAll(local + L"/memtally.txt").empty()) {
                 arcade::SetMemTally(true);

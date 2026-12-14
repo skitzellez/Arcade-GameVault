@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <map>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <vector>
 #include "peload.h"
@@ -137,6 +138,60 @@ static uint64_t G_DeleteObject(uint64_t obj) {
     return 1;
 }
 static uint64_t G_GetStockObject(uint64_t i) { return 0x7A000000 + (uint32_t)i; }
+// GDI objects of MFC's frame (brushes, pens, bitmaps, regions, palettes, fonts by W): the console has no GDI to draw
+// them, and the game draws with Direct3D, so they only need to exist (Batman's MFC start threw when its pattern
+// bitmap came back empty). Handle = 0x0E000000 | kind << 20 | number; GetObject / GetObjectType answer for them.
+enum FakeKind { kfBrush = 1, kfPen, kfBitmap, kfRegion, kfPalette, kfFont, kfDc };
+static std::atomic<uint32_t> g_fakeNext{1};
+static uint32_t Fake(int kind) { return 0x0E000000u | (uint32_t)kind << 20 | (g_fakeNext++ & 0xFFFFF); }
+static int FakeKindOf(uint32_t h) { return (h & 0xFF000000u) == 0x0E000000u ? (int)((h >> 20) & 0xF) : 0; }
+static uint64_t G_FakeBrush1(uint64_t) { return Fake(kfBrush); }
+static uint64_t G_FakeBrush2(uint64_t, uint64_t) { return Fake(kfBrush); }
+static uint64_t G_FakePen3(uint64_t, uint64_t, uint64_t) { return Fake(kfPen); }
+static uint64_t G_FakeBitmap3(uint64_t, uint64_t, uint64_t) { return Fake(kfBitmap); }
+static uint64_t G_FakeBitmap5(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return Fake(kfBitmap); }
+static uint64_t G_FakeBitmap6(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return Fake(kfBitmap); }
+static uint64_t G_FakeRegion1(uint64_t) { return Fake(kfRegion); }
+static uint64_t G_FakeRegion3(uint64_t, uint64_t, uint64_t) { return Fake(kfRegion); }
+static uint64_t G_FakeRegion4(uint64_t, uint64_t, uint64_t, uint64_t) { return Fake(kfRegion); }
+static uint64_t G_FakeRegion6(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { return Fake(kfRegion); }
+static uint64_t G_FakePalette1(uint64_t) { return Fake(kfPalette); }
+static uint64_t G_FakeFont1(uint64_t) { return Fake(kfFont); }
+static uint64_t G_FakeDc4(uint64_t, uint64_t, uint64_t, uint64_t) { return Fake(kfDc); }
+static uint64_t G_GetObjectType(uint64_t h) {
+    static const int type[] = {0, 2 /*OBJ_BRUSH*/, 1 /*OBJ_PEN*/, 7 /*OBJ_BITMAP*/, 8 /*OBJ_REGION*/, 5 /*OBJ_PAL*/,
+                               6 /*OBJ_FONT*/, 3 /*OBJ_DC*/};
+    int k = FakeKindOf((uint32_t)h);
+    if (k) return type[k];
+    if (((uint32_t)h & 0xFFFFFF00u) == 0x7A000000u) return 6;   // stock objects of ours: fonts
+    return 0;
+}
+static uint64_t G_GetObject(uint64_t h, uint64_t size, uint64_t out) {
+    // a zeroed description; a bitmap's is 8x8, 32 bits (BITMAP: type, width, height, width bytes, planes, bits)
+    if ((uint32_t)out && (uint32_t)size) {
+        memset((void*)(uintptr_t)(uint32_t)out, 0, (size_t)(uint32_t)size);
+        if (FakeKindOf((uint32_t)h) == kfBitmap && (uint32_t)size >= 18) {
+            int32_t* b = (int32_t*)(uintptr_t)(uint32_t)out;
+            b[1] = 8, b[2] = 8, b[3] = 32;
+            ((uint16_t*)(b + 4))[0] = 1, ((uint16_t*)(b + 4))[1] = 32;
+        }
+    }
+    return (uint32_t)size;
+}
+static uint64_t G_GetDeviceCaps(uint64_t, uint64_t i) {
+    switch ((uint32_t)i) {
+    case 88: case 90: return 96;      // LOGPIXELSX / Y
+    case 12: return 32;               // BITSPIXEL
+    case 14: return 1;                // PLANES
+    case 8: return 1920;              // HORZRES
+    case 10: return 1080;             // VERTRES
+    case 117: return 1080;            // DESKTOPVERTRES
+    case 118: return 1920;            // DESKTOPHORZRES
+    case 116: return 60;              // VREFRESH
+    case 24: return 0xFFFFFFFF;       // NUMCOLORS (more than 256)
+    default: return 0;
+    }
+}
 static uint64_t G_SetMapMode(uint64_t, uint64_t) { return 1; }
 static Font* DcFont(uint64_t dc) {
     auto it = g_dcFont.find((uint32_t)dc);
@@ -286,6 +341,16 @@ static const GdiFn kGdi[] = {
     {"CreateCompatibleDC", 1, (void*)G_CreateCompatibleDC}, {"DeleteDC", 1, (void*)G_DeleteDC},
     {"SelectObject", 2, (void*)G_SelectObject}, {"DeleteObject", 1, (void*)G_DeleteObject},
     {"GetStockObject", 1, (void*)G_GetStockObject}, {"SetMapMode", 2, (void*)G_SetMapMode},
+    {"CreateSolidBrush", 1, (void*)G_FakeBrush1}, {"CreatePatternBrush", 1, (void*)G_FakeBrush1},
+    {"CreateBrushIndirect", 1, (void*)G_FakeBrush1}, {"CreateHatchBrush", 2, (void*)G_FakeBrush2},
+    {"CreatePen", 3, (void*)G_FakePen3}, {"CreateCompatibleBitmap", 3, (void*)G_FakeBitmap3},
+    {"CreateBitmap", 5, (void*)G_FakeBitmap5}, {"CreateDIBitmap", 6, (void*)G_FakeBitmap6},
+    {"CreateRectRgnIndirect", 1, (void*)G_FakeRegion1}, {"CreatePolygonRgn", 3, (void*)G_FakeRegion3},
+    {"CreateRectRgn", 4, (void*)G_FakeRegion4}, {"CreateEllipticRgn", 4, (void*)G_FakeRegion4},
+    {"CreateRoundRectRgn", 6, (void*)G_FakeRegion6}, {"CreatePalette", 1, (void*)G_FakePalette1},
+    {"CreateFontIndirectW", 1, (void*)G_FakeFont1}, {"CreateDCW", 4, (void*)G_FakeDc4}, {"CreateDCA", 4, (void*)G_FakeDc4},
+    {"GetObjectType", 1, (void*)G_GetObjectType}, {"GetObjectW", 3, (void*)G_GetObject}, {"GetObjectA", 3, (void*)G_GetObject},
+    {"GetDeviceCaps", 2, (void*)G_GetDeviceCaps},
     {"GetTextMetricsA", 2, (void*)G_GetTextMetricsA}, {"GetCharABCWidthsA", 4, (void*)G_GetCharABCWidthsA},
     {"GetTextExtentPoint32A", 4, (void*)G_GetTextExtentPoint32A}, {"GetGlyphOutlineA", 7, (void*)G_GetGlyphOutlineA},
 };
