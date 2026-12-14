@@ -37,8 +37,8 @@ rem Microsoft's DXIL signer (redistributable, the same file xemu ships): Dozen n
 copy /y ..\XemuUWP\pkg\dxil.dll pkg\ >nul || exit /b 1
 rem Microsoft redistributables (DirectX June 2010 + VC2010) from this PC, mapped by the loader
 for %%d in (D3DX9_43.dll D3DCompiler_43.dll d3dx11_43.dll X3DAudio1_7.dll XAPOFX1_5.dll msvcr100.dll msvcp100.dll) do if exist C:\Windows\System32\%%d copy /y C:\Windows\System32\%%d pkg\x64\ >nul
-rem 32-bit DirectX helpers older games expect but often leave out: d3dx9_27 (Battle Fantasia), d3dx9_42 + d3dcompiler_42 (Caladrius AC); d3dx9_43 + the Visual C++ 2015+ runtime (ucrtbase, vcruntime140, msvcp140: Senjin Aleste)
-for %%d in (d3dx9_27.dll D3DX9_42.dll D3DCompiler_42.dll d3dx9_43.dll) do copy /y C:\Windows\SysWOW64\%%d pkg\x86\ >nul || exit /b 1
+rem 32-bit DirectX helpers older games expect but often leave out: d3dx9_27 (Battle Fantasia), d3dx9_42 + d3dcompiler_42 (Caladrius AC); d3dx9_43 + the Visual C++ 2015+ runtime (ucrtbase, vcruntime140, msvcp140: Senjin Aleste); d3dx10_43 + d3dx11_43 + d3dcompiler_43 (Batman: a copy without them closed at once)
+for %%d in (d3dx9_27.dll D3DX9_42.dll D3DCompiler_42.dll d3dx9_43.dll d3dx10_43.dll d3dx11_43.dll D3DCompiler_43.dll) do copy /y C:\Windows\SysWOW64\%%d pkg\x86\ >nul || exit /b 1
 rem the Visual C++ 2015+ runtime for 32-bit games, from Microsoft's redistributable folders (app-local deployment)
 copy /y "C:\Program Files (x86)\Windows Kits\10\Redist\10.0.26100.0\ucrt\DLLs\x86\ucrtbase.dll" pkg\x86\ >nul || exit /b 1
 for %%d in (vcruntime140.dll msvcp140.dll) do copy /y "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC\14.44.35112\x86\Microsoft.VC143.CRT\%%d" pkg\x86\ >nul || exit /b 1
