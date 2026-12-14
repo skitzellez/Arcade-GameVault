@@ -133,6 +133,14 @@ static void Setup() {
 // the pad -> the board's inputs. Which group/bit the game reads as what is set by the table below (found with the
 // game's own I/O test screen); analog 0 the wheel, 1 the gas, 2 the brake
 static unsigned g_tick;
+static bool g_cmdGas;   // (test: "g" in rio_cmd.txt = gas pressed)
+static bool IsBatman() {   // Batman's sdaemon.exe (its link time; Cars 2 uses the same board with other pins)
+    static const bool yes = [] {
+        const BYTE* m = (const BYTE*)GetModuleHandleA(nullptr);
+        return *(const DWORD*)(m + *(const LONG*)(m + 0x3C) + 8) == 0x54920000u;
+    }();
+    return yes;
+}
 static void FillInputs(unsigned char* p) {
     GvPad g = {};
     if (g_pad) g_pad(&g);
@@ -145,6 +153,96 @@ static void FillInputs(unsigned char* p) {
         // test mode: the pad's 16 buttons straight into groups 0..3 (to see on the I/O test screen which is which)
         groups[0] = b & 0xF, groups[1] = b >> 4 & 0xF, groups[2] = b >> 8 & 0xF, groups[3] = b >> 12 & 0xF;
     }
+    char cm[8] = "";
+    if (GetEnvironmentVariableA("ARCADE_RIO_CMD", cm, sizeof cm) > 0) {
+        // test: LocalState\rio_cmd.txt holds "group.bit" items (e.g. "3.0 5.0 5.0"): each pressed 300 ms, 300 ms apart
+        static char queue[512];
+        static int qpos = 0, qlen = 0;
+        static DWORD lastPoll = 0, phaseAt = 0;
+        static int curK = -1, curB = 0;
+        static bool down = false;
+        static int holdMs = 300;
+        DWORD now = GetTickCount();
+        if (qpos >= qlen && !down && now - lastPoll > 300) {
+            lastPoll = now;
+            char dir[400] = "";
+            if (GetEnvironmentVariableA("ARCADE_LOCAL", dir, sizeof dir) > 0) {
+                strcat_s(dir, "\\rio_cmd.txt");
+                HANDLE h = CreateFileA(dir, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    DWORD n = 0;
+                    ReadFile(h, queue, sizeof queue - 1, &n, nullptr);
+                    CloseHandle(h);
+                    DeleteFileA(dir);
+                    queue[n] = 0, qlen = (int)n, qpos = 0;
+                    Say("RIO cmd: %s", queue);
+                }
+            }
+        }
+        if (!down && qpos < qlen && now - phaseAt > 300) {
+            while (qpos < qlen && (queue[qpos] < '0' || queue[qpos] > '9') && queue[qpos] != 'g') qpos++;
+            if (qpos < qlen && queue[qpos] == 'g') {
+                qpos++, curK = 99, holdMs = 300;
+                if (qpos < qlen && queue[qpos] == ':') holdMs = atoi(queue + ++qpos);
+                while (qpos < qlen && queue[qpos] >= '0' && queue[qpos] <= '9') qpos++;
+                down = true, phaseAt = now;
+            }
+            else if (qpos < qlen) {
+                curK = atoi(queue + qpos), curB = 0;
+                while (qpos < qlen && queue[qpos] >= '0' && queue[qpos] <= '9') qpos++;
+                if (qpos < qlen && queue[qpos] == '.') curB = atoi(queue + ++qpos);
+                while (qpos < qlen && queue[qpos] >= '0' && queue[qpos] <= '9') qpos++;
+                holdMs = 300;
+                if (qpos < qlen && queue[qpos] == ':') holdMs = atoi(queue + ++qpos);
+                while (qpos < qlen && queue[qpos] >= '0' && queue[qpos] <= '9') qpos++;
+                down = true, phaseAt = now;
+            }
+        } else if (down && now - phaseAt > (DWORD)holdMs) {
+            down = false, phaseAt = now;
+        }
+        g_cmdGas = down && curK == 99;
+        unsigned char k[13] = {};
+        if (down && curK >= 0 && curK < 13) k[curK] = (unsigned char)(1 << (curB & 3));
+        d[0] = (unsigned char)(k[0] << 4 | k[1]); d[1] = (unsigned char)(k[2] << 4);
+        d[2] = (unsigned char)(k[3] << 4 | k[4]); d[3] = (unsigned char)(k[5] << 4 | k[6]);
+        d[5] = (unsigned char)(k[7] << 4 | k[8]); d[6] = (unsigned char)(k[9] << 4 | k[10]); d[7] = (unsigned char)(k[11] << 4 | k[12]);
+        groups[0] = 0xFFFF;
+    }
+    char sw[8] = "";
+    if (groups[0] != 0xFFFF && GetEnvironmentVariableA("ARCADE_RIO_SWEEP", sw, sizeof sw) > 0) {
+        // test: one input at a time, 8 s each after 30 s, in the game's own pin order k0..k12 (4 bits each)
+        static DWORD t0 = GetTickCount();
+        static int last = -1;
+        DWORD ms = GetTickCount() - t0;
+        int step = ms < 30000 ? -1 : int((ms - 30000) / 8000);
+        if (step >= 52) step = -1;
+        if (step != last) { last = step; if (step >= 0) Say("RIO sweep: pin k%d bit %d", step / 4, step % 4); else Say("RIO sweep: none"); }
+        unsigned char k[13] = {};
+        if (step >= 0) k[step / 4] = (unsigned char)(1 << (step % 4));
+        d[0] = (unsigned char)(k[0] << 4 | k[1]); d[1] = (unsigned char)(k[2] << 4);
+        d[2] = (unsigned char)(k[3] << 4 | k[4]); d[3] = (unsigned char)(k[5] << 4 | k[6]);
+        d[5] = (unsigned char)(k[7] << 4 | k[8]); d[6] = (unsigned char)(k[9] << 4 | k[10]); d[7] = (unsigned char)(k[11] << 4 | k[12]);
+        groups[0] = 0xFFFF;   // (marker: skip the normal fill below)
+    }
+    if (groups[0] != 0xFFFF && IsBatman() && !raw[0]) {
+        // Batman (2014): the board's pins as the game reads them (found on the Series X, 12-14, with the game's
+        // operator menu and in play): k0/k1 the wheel's two red buttons (fire; select in menus), k2 the bat button
+        // (view; skips movies), k3 Test, k4 Service, k5 Volume up, k6 Volume down (menu up/down)
+        unsigned char k[13] = {};
+        if (b & (0x1000 | 0x10)) k[0] = 1;   // A, Menu: fire / select / start
+        if (b & (0x200 | 0x4000)) k[1] = 1;  // RB, X: the other fire button
+        if (b & 0x2000) k[1] = 1;            // B: (boost has no pin of its own found yet: fires too)
+        if (b & 0x8000) k[2] = 1;            // Y: view / skip
+        if (b & 0x40) k[3] = 1;              // L3: Test (operator menu)
+        if (b & 0x80) k[4] = 1;              // R3: Service
+        if (b & 0x01) k[5] = 1;              // D-pad up: Volume up (menu up)
+        if (b & 0x02) k[6] = 1;              // D-pad down: Volume down (menu down)
+        d[0] = (unsigned char)(k[0] << 4 | k[1]); d[1] = (unsigned char)(k[2] << 4);
+        d[2] = (unsigned char)(k[3] << 4 | k[4]); d[3] = (unsigned char)(k[5] << 4 | k[6]);
+        d[5] = d[6] = d[7] = 0;
+        groups[0] = 0xFFFF;
+    }
+    if (groups[0] != 0xFFFF) {
     d[0] = (unsigned char)(groups[0] << 4 | groups[1]);
     d[1] = (unsigned char)(groups[2] << 4 | groups[3]);
     d[2] = (unsigned char)(groups[4] << 4 | groups[5]);
@@ -152,6 +250,7 @@ static void FillInputs(unsigned char* p) {
     d[5] = (unsigned char)(groups[8] << 4 | groups[9]);
     d[6] = (unsigned char)(groups[10] << 4 | groups[11]);
     d[7] = (unsigned char)(groups[12] << 4 | groups[13]);
+    }
     int a[4];
     // the units the game's calibration is in: Batman (2014) 0..255 in the 12-bit fields (defaults 10..245, centre
     // 126..129; a 12-bit centre read as far past full right); Cars 2 (2013) full 12-bit (its settings: wheel 279..3702)
@@ -162,6 +261,7 @@ static void FillInputs(unsigned char* p) {
     }();
     a[0] = (g.lx + 32768) >> shift;             // wheel, centred
     a[1] = shift == 8 ? g.rt : g.rt * 4095 / 255;   // gas
+    if (g_cmdGas) a[1] = shift == 8 ? 255 : 4095;
     a[2] = shift == 8 ? g.lt : g.lt * 4095 / 255;   // brake
     a[3] = 0;
     for (int k = 0; k < 4; k++) a[k] = a[k] < 0 ? 0 : a[k] > 4095 ? 4095 : a[k];
