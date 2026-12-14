@@ -1188,6 +1188,10 @@ static uint64_t B_CreateFileA2(uint64_t name, uint64_t acc, uint64_t share, uint
     if (RedirectCabinetPath(n, cab)) n = cab.c_str();
     std::string ks;
     n = KonamiSave(n, ks);
+    if (!NetFsOn() && n && (uint32_t)disp == OPEN_EXISTING && !((uint32_t)acc & GENERIC_WRITE) && strstr(n, "Settings")) {
+        std::wstring w(n, n + strlen(n));
+        FixGameSettingsLocal(w);
+    }
     if (NetFsOn() && n)
         if (void* nf = FindNetFsShim("kernel32.dll", "CreateFileA")) {   // a game played from the NAS
             HANDLE h = ((HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, void*, DWORD, DWORD, HANDLE))nf)(n, (DWORD)acc, (DWORD)share, nullptr,
@@ -1226,6 +1230,8 @@ static uint64_t B_CreateFileW2(uint64_t name, uint64_t acc, uint64_t share, uint
         for (const wchar_t* c = n; *c; c++) a += (char)*c;
         if (RedirectCabinetPath(a.c_str(), cab)) cabW.assign(cab.begin(), cab.end()), n = cabW.c_str();
     }
+    if (!NetFsOn() && n && (uint32_t)disp == OPEN_EXISTING && !((uint32_t)acc & GENERIC_WRITE) && wcsstr(n, L"Settings"))
+        FixGameSettingsLocal(n);
     if (NetFsOn() && n)
         if (void* nf = FindNetFsShim("kernel32.dll", "CreateFileW")) {   // a game played from the NAS
             HANDLE h = ((HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, void*, DWORD, DWORD, HANDLE))nf)(n, (DWORD)acc, (DWORD)share, nullptr,

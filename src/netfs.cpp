@@ -330,7 +330,7 @@ static HANDLE WINAPI N_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECUR
     if (disp == OPEN_EXISTING || disp == OPEN_ALWAYS) {   // a settings file the game needs fixed: its own copy, fixed
         size_t k = rel.find_last_of(L'\\');
         std::wstring file = rel.substr(k == std::wstring::npos ? 0 : k + 1);
-        if (!_wcsicmp(file.c_str(), L"LocalSettings.txt")) {
+        if (!_wcsnicmp(file.c_str(), L"LocalSettings", 13)) {   // (and its _back1 / _back2 copies)
             std::vector<uint8_t> data;
             bool have = false;
             if (LocalExists(ov)) {

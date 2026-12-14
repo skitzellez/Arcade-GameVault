@@ -95,7 +95,8 @@ bool NetFsOn();
 bool NetFsReadAll(const std::wstring& path, std::vector<uint8_t>& out);
 std::wstring NetFsLocal(const std::wstring& path);
 // a game's settings file fixed on its way in (arcade_io.cpp): true if the data was changed
-bool FixGameSettings(const std::wstring& file, std::vector<uint8_t>& data);   // a NAS path: its local copy (written by the game) if there is one
+bool FixGameSettings(const std::wstring& file, std::vector<uint8_t>& data);
+void FixGameSettingsLocal(const std::wstring& path);   // arcade_io.cpp: the same, for a game on a console drive   // a NAS path: its local copy (written by the game) if there is one
 bool NetFsHandle(void* h);
 void NetFsAddRef(void* h);
 uint64_t NetFsSize(void* h);

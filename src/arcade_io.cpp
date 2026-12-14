@@ -897,7 +897,9 @@ static uint32_t RawThrillsSum(const std::string& t) {
     return n;
 }
 bool FixGameSettings(const std::wstring& file, std::vector<uint8_t>& data) {
-    if (_wcsicmp(file.c_str(), L"LocalSettings.txt")) return false;
+    // LocalSettings.txt and its backups (LocalSettings_back1.txt, _back2: the game falls back to them)
+    if (_wcsnicmp(file.c_str(), L"LocalSettings", 13) || file.size() < 17 || _wcsicmp(file.c_str() + file.size() - 4, L".txt"))
+        return false;
     std::string t(data.begin(), data.end());
     size_t cs = t.rfind("checksum=0x");
     if (cs == std::string::npos || t.find("NeedToCalibrate2=true") == std::string::npos) return false;
@@ -926,6 +928,29 @@ bool FixGameSettings(const std::wstring& file, std::vector<uint8_t>& data) {
     data.assign(out.begin(), out.end());
     Log("settings: %ls: %d controls marked calibrated (our pad needs none), checksum made again", file.c_str(), fixed);
     return true;
+}
+// the same fix for a game on a console drive (USB, not the NAS): the game's own file, fixed in place when it is
+// read (12-13: a player's Batman on E:\ stopped at "You need to calibrate the steering wheel and gas pedal")
+void FixGameSettingsLocal(const std::wstring& path) {
+    size_t k = path.find_last_of(L"\\/");
+    std::wstring file = path.substr(k == std::wstring::npos ? 0 : k + 1);
+    if (_wcsnicmp(file.c_str(), L"LocalSettings", 13)) return;
+    std::vector<uint8_t> data;
+    HANDLE i = CreateFile2FromAppW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, nullptr);
+    if (i == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz;
+    bool have = false;
+    if (GetFileSizeEx(i, &sz) && sz.QuadPart > 0 && sz.QuadPart < (1 << 20)) {
+        data.resize((size_t)sz.QuadPart);
+        DWORD n = 0;
+        have = ReadFile(i, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size();
+    }
+    CloseHandle(i);
+    if (!have || !FixGameSettings(file, data)) return;
+    HANDLE o = CreateFile2FromAppW(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+    DWORD w = 0;
+    if (o != INVALID_HANDLE_VALUE) WriteFile(o, data.data(), DWORD(data.size()), &w, nullptr), CloseHandle(o);
+    Log("settings: %ls fixed in place (%s)", path.c_str(), w == data.size() ? "written" : "NOT written");
 }
 static HANDLE WINAPI S_CreateFileW(LPCWSTR name, DWORD acc, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD fl, HANDLE t) {
     if (name) {
