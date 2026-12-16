@@ -88,6 +88,8 @@ struct GvPad {
 };
 typedef DWORD(WINAPI* PadRead)(GvPad*);
 static PadRead g_pad;
+typedef DWORD(WINAPI* KeypadRead)(DWORD);   // gvio.dll GvKeypad(1): the loader's keypad (keypad.cpp)
+static KeypadRead g_keypadRead;
 
 static void Say(const char* fmt, ...) {
     char b[512];
@@ -127,6 +129,7 @@ static void Setup() {
     g_bus.devices = &g_dev;
     HMODULE io = LoadLibraryA("gvio.dll");
     g_pad = io ? (PadRead)GetProcAddress(io, "GvPadRead") : nullptr;
+    g_keypadRead = io ? (KeypadRead)GetProcAddress(io, "GvKeypad") : nullptr;
     Say("RIO board (libusb0 stand-in): one board, USB 0C70:0780%s", g_pad ? ", played from the pad" : ", NO pad");
 }
 
@@ -134,6 +137,7 @@ static void Setup() {
 // game's own I/O test screen); analog 0 the wheel, 1 the gas, 2 the brake
 static unsigned g_tick;
 static bool g_cmdGas;   // (test: "g" in rio_cmd.txt = gas pressed)
+static unsigned char g_keypad = 0xFF;   // Batman: data[17], keypad key number high nibble (15 = none)
 static bool IsBatman() {   // Batman's sdaemon.exe (its link time; Cars 2 uses the same board with other pins)
     static const bool yes = [] {
         const BYTE* m = (const BYTE*)GetModuleHandleA(nullptr);
@@ -180,8 +184,15 @@ static void FillInputs(unsigned char* p) {
             }
         }
         if (!down && qpos < qlen && now - phaseAt > 300) {
-            while (qpos < qlen && (queue[qpos] < '0' || queue[qpos] > '9') && queue[qpos] != 'g') qpos++;
-            if (qpos < qlen && queue[qpos] == 'g') {
+            while (qpos < qlen && (queue[qpos] < '0' || queue[qpos] > '9') && queue[qpos] != 'g' && queue[qpos] != 'p') qpos++;
+            if (qpos < qlen && queue[qpos] == 'p') {   // "p<n>": keypad key n (0-9, 10 '*', 11 '#')
+                curK = 100 + atoi(queue + ++qpos), holdMs = 300;
+                while (qpos < qlen && queue[qpos] >= '0' && queue[qpos] <= '9') qpos++;
+                if (qpos < qlen && queue[qpos] == ':') holdMs = atoi(queue + ++qpos);
+                while (qpos < qlen && queue[qpos] >= '0' && queue[qpos] <= '9') qpos++;
+                down = true, phaseAt = now;
+            }
+            else if (qpos < qlen && queue[qpos] == 'g') {
                 qpos++, curK = 99, holdMs = 300;
                 if (qpos < qlen && queue[qpos] == ':') holdMs = atoi(queue + ++qpos);
                 while (qpos < qlen && queue[qpos] >= '0' && queue[qpos] <= '9') qpos++;
@@ -201,6 +212,7 @@ static void FillInputs(unsigned char* p) {
             down = false, phaseAt = now;
         }
         g_cmdGas = down && curK == 99;
+        g_keypad = (unsigned char)((down && curK >= 100 && curK <= 111 ? curK - 100 : 15) << 4 | 0x0F);
         unsigned char k[13] = {};
         if (down && curK >= 0 && curK < 13) k[curK] = (unsigned char)(1 << (curB & 3));
         d[0] = (unsigned char)(k[0] << 4 | k[1]); d[1] = (unsigned char)(k[2] << 4);
@@ -228,6 +240,22 @@ static void FillInputs(unsigned char* p) {
         // Batman (2014): the board's pins as the game reads them (found on the Series X, 12-14, with the game's
         // operator menu and in play): k0/k1 the wheel's two red buttons (fire; select in menus), k2 the bat button
         // (view; skips movies), k3 Test, k4 Service, k5 Volume up, k6 Volume down (menu up/down)
+        // the dashboard keypad (missile disarm codes): the board sends ONE key number in data[17]'s high nibble,
+        // 0-9 the digits, 10 '*', 11 '#', 15 none (the game's own idle value; read at 0x12fae30, table 0x198e340).
+        // The loader's keypad (keypad.cpp) gives it: tap View for the on-screen keypad, or hold View + a button.
+        // (An older loader without GvKeypad: hold View: A 1, B 2, X 3, Y 4, D-pad up 5 / right 6 / down 7 / left 8,
+        // LB 9, RB 0, L3 *, R3 #.)
+        int key = 15;
+        if (g_keypadRead) {
+            key = (int)g_keypadRead(1) & 15;   // (the pad's buttons already come without the keypad's)
+        } else if (b & 0x20) {
+            static const struct { unsigned short bit; unsigned char key; } kKeys[] = {
+                {0x1000, 1}, {0x2000, 2}, {0x4000, 3}, {0x8000, 4}, {0x01, 5}, {0x08, 6},
+                {0x02, 7}, {0x04, 8}, {0x100, 9}, {0x200, 0}, {0x40, 10}, {0x80, 11}};
+            for (auto& m : kKeys)
+                if (b & m.bit) { key = m.key; break; }
+            b = 0;
+        }
         unsigned char k[13] = {};
         if (b & (0x1000 | 0x10)) k[0] = 1;   // A, Menu: fire / select / start
         if (b & (0x200 | 0x4000)) k[1] = 1;  // RB, X: the other fire button
@@ -240,6 +268,7 @@ static void FillInputs(unsigned char* p) {
         d[0] = (unsigned char)(k[0] << 4 | k[1]); d[1] = (unsigned char)(k[2] << 4);
         d[2] = (unsigned char)(k[3] << 4 | k[4]); d[3] = (unsigned char)(k[5] << 4 | k[6]);
         d[5] = d[6] = d[7] = 0;
+        g_keypad = (unsigned char)(key << 4 | 0x0F);
         groups[0] = 0xFFFF;
     }
     if (groups[0] != 0xFFFF) {
@@ -271,7 +300,7 @@ static void FillInputs(unsigned char* p) {
     d[14] = (unsigned char)a[1];
     d[15] = (unsigned char)a[2];
     d[16] = (unsigned char)a[3];
-    d[17] = 0;
+    d[17] = IsBatman() ? g_keypad : 0;
 }
 static void FillStatus(unsigned char* p) {
     unsigned char* d = p + 3;

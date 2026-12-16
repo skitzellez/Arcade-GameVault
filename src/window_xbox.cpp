@@ -687,6 +687,7 @@ static HRESULT STDMETHODCALLTYPE H_Present(IDXGISwapChain* sc, UINT sync, UINT f
         char b[16] = "";
         return GetEnvironmentVariableA("ARCADE_SHOT_EVERY", b, sizeof b) ? (unsigned)strtoul(b, nullptr, 10) : 0u;
     }();
+    KeypadDraw(sc);   // the on-screen keypad over the game's picture, when open (keypad.cpp)
     if ((n == 600 || n <= 10 || (every && n % every == 0)) && !g_shotPath.empty()) SaveFrame(sc);
     HRESULT hr = g_present(sc, sync, flags);
     if (n <= 3 || n % 120 == 0) Log("frames shown: %llu (last Present 0x%08lx)", (unsigned long long)n, (unsigned long)hr);

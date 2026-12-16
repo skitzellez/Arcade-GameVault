@@ -73,6 +73,12 @@ int64_t FileBackedBytes();
 void* FindXAudio27Shim(const char* dll, const char* func);   // xaudio27.cpp
 void ApplyProfilePatches(uint8_t* base, size_t size, const std::wstring& exePath);   // arcade_io.cpp
 void SetPadReader(bool (*reader)(unsigned index, void* xinputState));   // arcade_io.cpp: the Xbox pads
+// keypad.cpp: the on-screen keypad (cabinets with a dashboard keypad)
+void KeypadEnable();
+bool KeypadOn();
+int KeypadKey();                       // the held key: 0-9, 10 '*', 11 '#', 15 none
+void KeypadFilter(uint16_t& buttons);  // the pad's buttons as the game sees them (taken while the keypad is used)
+void KeypadDraw(void* swapChain);      // IDXGISwapChain*: drawn into its back buffer when open
 struct PadIn {   // one Xbox pad, XInput-style (controls.cpp)
     uint16_t buttons;
     uint8_t lt, rt;

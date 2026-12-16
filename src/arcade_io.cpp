@@ -789,8 +789,14 @@ static uint64_t G_FastIoRead(uint64_t command) {
 static uint64_t G_PadRead(uint64_t out) {
     if (!(uint32_t)out) return 0;
     PadState p = Pad();
+    KeypadFilter(p.buttons);   // (only once a game turned the keypad on)
     memcpy((void*)(uintptr_t)(uint32_t)out, &p, sizeof p);
     return 1;
+}
+// the cabinet keypad (keypad.cpp): GvKeypad(1) turns it on and gives the held key (0-9, 10 '*', 11 '#', 15 none)
+static uint64_t G_Keypad(uint64_t on) {
+    if (on) KeypadEnable();
+    return (uint64_t)KeypadKey();
 }
 void* FindGvIo32(const char* dll, const char* func, int& args) {
     if (_stricmp(dll, "gvio.dll")) return nullptr;
@@ -798,6 +804,7 @@ void* FindGvIo32(const char* dll, const char* func, int& args) {
     if (!told) told = true, Log("Fast I/O board (iDmacDrv32): the pad");
     if (!strcmp(func, "GvFastIoRead")) return args = 1, (void*)G_FastIoRead;
     if (!strcmp(func, "GvPadRead")) return args = 1, (void*)G_PadRead;
+    if (!strcmp(func, "GvKeypad")) return args = 1, (void*)G_Keypad;
     return nullptr;
 }
 // --- data files patched on the way in: a copy in the loader's own storage (LocalState\patched), made once, opened
