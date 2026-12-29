@@ -964,8 +964,8 @@ bool NetFsMount(const std::wstring& exeUrl, const std::wstring& rootUrl, const s
     g_on = true;
     out = std::wstring(kRoot) + L"\\" + Widen(exePath.substr(rootPath.size() + (rootPath.empty() ? 0 : 1)));
     g_cwd = out.substr(0, out.find_last_of(L'\\'));
-    Log("NAS: %s\\%s\\%s as %ls (signed in as %s); what the game writes goes to %ls", server.c_str(), share.c_str(),
-        rootPath.c_str(), kRoot, g_user.c_str(), g_overlay.c_str());
+    Log("NAS: %s\\%s\\%s as %ls (%s); what the game writes goes to %ls", server.c_str(), share.c_str(),
+        rootPath.c_str(), kRoot, g_user.empty() ? "guest" : "signed in", g_overlay.c_str());
     return true;
 }
 

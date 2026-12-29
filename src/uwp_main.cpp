@@ -29,14 +29,22 @@ using namespace Windows::UI::Core;
 namespace {
 std::mutex g_lock;
 std::wstring g_logPath;
-void LogOut(const char* s) {
-    std::lock_guard<std::mutex> l(g_lock);
-    HANDLE h = CreateFile2FromAppW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, OPEN_ALWAYS, nullptr);
+std::wstring g_sharedLog;    // the same lines in Game Vault's log folder ("" = none), so a problem report has them
+uint64_t g_sharedLogged = 0;
+void AppendLine(const std::wstring& path, const char* s) {
+    HANDLE h = CreateFile2FromAppW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, OPEN_ALWAYS, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     DWORD n;
     WriteFile(h, s, (DWORD)strlen(s), &n, nullptr);
     WriteFile(h, "\r\n", 2, &n, nullptr);
     CloseHandle(h);
+}
+void LogOut(const char* s) {
+    std::lock_guard<std::mutex> l(g_lock);
+    AppendLine(g_logPath, s);
+    if (g_sharedLog.empty() || g_sharedLogged > (2u << 20)) return;   // (the start of a run says why it ended)
+    g_sharedLogged += strlen(s) + 2;
+    AppendLine(g_sharedLog, s);
 }
 std::vector<uint8_t> ReadAll(const std::wstring& path) {
     std::vector<uint8_t> v;
@@ -210,6 +218,13 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         std::wstring local = Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
         g_logPath = local + L"\\arcade_log.txt";
         DeleteFileFromAppW(g_logPath.c_str());
+        try {
+            std::wstring dir = std::wstring(Windows::Storage::ApplicationData::Current().GetPublisherCacheFolder(L"games").Path()) + L"\\logs";
+            CreateDirectoryFromAppW(dir.c_str(), nullptr);
+            g_sharedLog = dir + L"\\PC Arcade (Game Vault Arcade).log";
+            DeleteFileFromAppW(g_sharedLog.c_str());
+        } catch (...) {   // no shared folder: only the app's own log
+        }
         arcade::SetLog(LogOut);
         {
             auto v = winrt::Windows::ApplicationModel::Package::Current().Id().Version();
